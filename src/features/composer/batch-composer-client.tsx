@@ -1,0 +1,1235 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { toast } from "sonner";
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  GripVertical,
+  Send,
+} from "lucide-react";
+import { PlatformBadge } from "@/components/platform-badge";
+import {
+  applyVariantToInstagramCaption,
+  countEligibleJobs,
+  partitionVideosByEligibility,
+  resolvePlatformDraftCopy,
+} from "./eligibility";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import type { ParsedHubzKit } from "@/features/hubz-importer/parser";
+import {
+  formatDurationMs,
+  jakartaLocalInputToUtc,
+  utcToJakartaLocalInput,
+} from "@/lib/time";
+import type { Platform } from "@/server/platforms/types";
+import { validateForPlatform } from "@/server/publishing/validation";
+
+type ComposerVideo = {
+  id: string;
+  sourceProjectSlug: string | null;
+  originalName: string;
+  thumbnail9x16Path: string | null;
+  thumbnail16x9Path: string | null;
+  subtitlePath: string | null;
+  durationMs: number | null;
+  width: number | null;
+  height: number | null;
+  kit: ParsedHubzKit | null;
+  publishedPlatforms: string[];
+};
+
+type AccountOption = {
+  id: string;
+  platform: string;
+  displayName: string;
+};
+
+type VideoDraft = {
+  youtubeTitle: string;
+  facebookTitle: string;
+  youtubeCaption: string;
+  facebookCaption: string;
+  instagramCaption: string;
+  youtubeTags: string;
+  attributionText: string;
+  pinnedComment: string;
+  autoPostComment: boolean;
+  facebookPostMode: "REELS" | "VIDEO";
+  instagramShareToFeed: boolean;
+  youtubeUploadCaptions: boolean;
+  youtubeUploadThumbnail: boolean;
+};
+
+function defaultStartWib(): string {
+  const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  const base = utcToJakartaLocalInput(tomorrow).slice(0, 10);
+  return `${base}T18:30`;
+}
+
+function buildInitialDraft(video: ComposerVideo): VideoDraft {
+  const over90s = video.durationMs != null && video.durationMs > 90_000;
+  const defaultTitle =
+    video.kit?.titleVariants[0] ||
+    video.kit?.projectTitle ||
+    video.originalName.replace(/\.[^.]+$/, "");
+  return {
+    youtubeTitle: defaultTitle,
+    facebookTitle: defaultTitle,
+    youtubeCaption:
+      video.kit?.youtubeCaption ||
+      video.kit?.socialCaption ||
+      "Short video description #Shorts",
+    facebookCaption:
+      video.kit?.facebookCaption ||
+      video.kit?.socialCaption ||
+      video.kit?.youtubeCaption ||
+      "Short video caption",
+    instagramCaption:
+      video.kit?.instagramCaption ||
+      video.kit?.socialCaption ||
+      video.kit?.youtubeCaption ||
+      "Short video caption",
+    youtubeTags: video.kit?.youtubeTags.join(", ") || "",
+    attributionText: video.kit?.attributionText || "",
+    pinnedComment: video.kit?.pinnedComment || "",
+    autoPostComment: Boolean(video.kit?.pinnedComment?.trim()),
+    facebookPostMode: over90s ? "VIDEO" : "REELS",
+    instagramShareToFeed: true,
+    youtubeUploadCaptions: Boolean(video.subtitlePath),
+    youtubeUploadThumbnail: Boolean(video.thumbnail16x9Path || video.thumbnail9x16Path),
+  };
+}
+
+const PLATFORM_SHORT_LABEL: Record<string, string> = {
+  YOUTUBE: "YT",
+  FACEBOOK: "FB",
+  INSTAGRAM: "IG",
+  TIKTOK: "TT",
+};
+
+const ALL_PLATFORMS: Platform[] = ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"];
+
+const INTERVAL_LABELS: Record<string, string> = {
+  "0": "Same time",
+  "5": "Every 5 minutes",
+  "10": "Every 10 minutes",
+  "15": "Every 15 minutes",
+  "30": "Every 30 minutes",
+  "60": "Every 1 hour",
+  "360": "Every 6 hours",
+  "720": "Every 12 hours",
+  "1440": "Every 1 day (24h)",
+  "2880": "Every 2 days (48h)",
+};
+
+const FB_MODE_LABELS: Record<"REELS" | "VIDEO", string> = {
+  REELS: "Facebook Reels API (strict 3–90s)",
+  VIDEO: "Page Video Fallback (> 90s supported)",
+};
+
+export function BatchComposerClient({
+  videos,
+  accounts,
+  initialSelectedIds,
+  defaultYoutubeCategoryId = "27",
+}: {
+  videos: ComposerVideo[];
+  accounts: AccountOption[];
+  initialSelectedIds: string[];
+  defaultYoutubeCategoryId?: string;
+}) {
+  const router = useRouter();
+  const [completedExpanded, setCompletedExpanded] = useState(false);
+  const [videoOrder, setVideoOrder] = useState<string[]>(() => {
+    const validPre = initialSelectedIds.filter((id) => videos.some((v) => v.id === id));
+    const rest = videos.map((v) => v.id).filter((id) => !validPre.includes(id));
+    return [...validPre, ...rest];
+  });
+  const [draggedVideoId, setDraggedVideoId] = useState<string | null>(null);
+  const [selectedVideoIds, setSelectedVideoIds] = useState<string[]>(() => {
+    if (initialSelectedIds.length > 0) {
+      return initialSelectedIds.filter((id) => videos.some((v) => v.id === id));
+    }
+    return videos.map((v) => v.id);
+  });
+  const [selectedPlatforms, setSelectedPlatforms] = useState<Platform[]>(() => {
+    const connected = ALL_PLATFORMS.filter((p) => accounts.some((a) => a.platform === p));
+    return connected.length > 0 ? connected : ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"];
+  });
+  const [selectedAccountByPlatform, setSelectedAccountByPlatform] = useState<
+    Record<string, string>
+  >(() => {
+    const initial: Record<string, string> = {};
+    for (const p of ALL_PLATFORMS) {
+      const first = accounts.find((a) => a.platform === p);
+      if (first) initial[p] = first.id;
+    }
+    return initial;
+  });
+  const [scheduleMode, setScheduleMode] = useState<"now" | "scheduled">("scheduled");
+  const [nowAnchorUtc, setNowAnchorUtc] = useState<Date>(() => new Date());
+  const [startWib, setStartWib] = useState<string>(defaultStartWib);
+  const [fallbackUtc] = useState<Date>(() => new Date(Date.now() + 24 * 60 * 60 * 1000));
+  const [intervalMinutes, setIntervalMinutes] = useState<number>(1440);
+  const [submitting, setSubmitting] = useState(false);
+
+  const [drafts, setDrafts] = useState<Record<string, VideoDraft>>(() => {
+    const map: Record<string, VideoDraft> = {};
+    for (const v of videos) {
+      map[v.id] = buildInitialDraft(v);
+    }
+    return map;
+  });
+
+  const orderedVideos = useMemo(() => {
+    const map = new Map(videos.map((v) => [v.id, v]));
+    return videoOrder
+      .map((id) => map.get(id))
+      .filter((v): v is ComposerVideo => Boolean(v));
+  }, [videos, videoOrder]);
+
+  const { ready: readyEntries, completed: completedEntries } = useMemo(
+    () => partitionVideosByEligibility(orderedVideos, selectedPlatforms),
+    [orderedVideos, selectedPlatforms]
+  );
+
+  const activeEntries = useMemo(
+    () => readyEntries.filter((entry) => selectedVideoIds.includes(entry.video.id)),
+    [readyEntries, selectedVideoIds]
+  );
+
+  function moveVideo(id: string, direction: -1 | 1) {
+    setVideoOrder((prev) => {
+      const readyIds = readyEntries.map((r) => r.video.id);
+      const visIdx = readyIds.indexOf(id);
+      const targetVisIdx = visIdx + direction;
+      if (visIdx === -1 || targetVisIdx < 0 || targetVisIdx >= readyIds.length) {
+        return prev;
+      }
+      const targetId = readyIds[targetVisIdx];
+      const next = [...prev];
+      const fromIdx = next.indexOf(id);
+      const toIdx = next.indexOf(targetId);
+      [next[fromIdx], next[toIdx]] = [next[toIdx], next[fromIdx]];
+      return next;
+    });
+  }
+
+  function reorderByDrop(sourceId: string, targetId: string) {
+    if (sourceId === targetId) return;
+    setVideoOrder((prev) => {
+      const next = prev.filter((id) => id !== sourceId);
+      const targetIdx = next.indexOf(targetId);
+      if (targetIdx === -1) return prev;
+      next.splice(targetIdx, 0, sourceId);
+      return next;
+    });
+  }
+
+  function toggleVideo(id: string) {
+    setSelectedVideoIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }
+
+  function togglePlatform(p: Platform) {
+    setSelectedPlatforms((prev) =>
+      prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]
+    );
+  }
+
+  function updateDraft(videoId: string, patch: Partial<VideoDraft>) {
+    setDrafts((prev) => ({
+      ...prev,
+      [videoId]: { ...prev[videoId], ...patch },
+    }));
+  }
+
+  const computedSchedule = useMemo(() => {
+    let baseUtc: Date;
+    if (scheduleMode === "now") {
+      baseUtc = nowAnchorUtc;
+    } else {
+      try {
+        baseUtc = jakartaLocalInputToUtc(startWib);
+      } catch {
+        baseUtc = fallbackUtc;
+      }
+    }
+    return activeEntries.map((entry, idx) => {
+      const slotUtc = new Date(baseUtc.getTime() + idx * intervalMinutes * 60 * 1000);
+      return {
+        video: entry.video,
+        pendingPlatforms: entry.pendingPlatforms,
+        skippedPlatforms: entry.skippedPlatforms,
+        scheduledAtUtc: slotUtc,
+      };
+    });
+  }, [activeEntries, scheduleMode, nowAnchorUtc, startWib, intervalMinutes, fallbackUtc]);
+
+  const totalJobCount = useMemo(() => countEligibleJobs(activeEntries), [activeEntries]);
+
+  async function handleSubmit() {
+    if (totalJobCount === 0) {
+      toast.error("Select at least one eligible video and target channel.");
+      return;
+    }
+
+    const submitBaseUtc = scheduleMode === "now" ? new Date() : null;
+    const jobsPayload = [];
+    for (let idx = 0; idx < computedSchedule.length; idx++) {
+      const { video, pendingPlatforms, scheduledAtUtc } = computedSchedule[idx];
+      const effectiveScheduledUtc = submitBaseUtc
+        ? new Date(submitBaseUtc.getTime() + idx * intervalMinutes * 60 * 1000)
+        : scheduledAtUtc;
+      const d = drafts[video.id];
+      for (const platform of pendingPlatforms) {
+        const chosenId = selectedAccountByPlatform[platform];
+        const account =
+          (chosenId ? accounts.find((a) => a.id === chosenId && a.platform === platform) : null) ??
+          accounts.find((a) => a.platform === platform);
+        const { title, caption, hashtags } = resolvePlatformDraftCopy(d, video.kit, platform);
+
+        const shouldAutoComment = d.autoPostComment && Boolean(d.pinnedComment.trim());
+        const platformOptions: Record<string, unknown> =
+          platform === "YOUTUBE"
+            ? {
+                tags: d.youtubeTags
+                  .split(",")
+                  .map((t) => t.trim())
+                  .filter(Boolean),
+                categoryId: defaultYoutubeCategoryId,
+                defaultLanguage: video.kit?.language ?? "id",
+                selfDeclaredMadeForKids: false,
+                uploadCaptions: d.youtubeUploadCaptions,
+                uploadThumbnail: d.youtubeUploadThumbnail,
+                autoPostComment: shouldAutoComment,
+              }
+            : platform === "FACEBOOK"
+              ? { postMode: d.facebookPostMode, autoPostComment: shouldAutoComment }
+              : platform === "INSTAGRAM"
+                ? {
+                    shareToFeed: d.instagramShareToFeed,
+                    thumbOffsetMs: 1000,
+                    autoPostComment: shouldAutoComment,
+                  }
+                : { mode: "ASSISTED" };
+
+        jobsPayload.push({
+          videoId: video.id,
+          platform,
+          accountId: account?.id ?? null,
+          title,
+          caption,
+          hashtags: hashtags || null,
+          attributionText: d.attributionText || null,
+          pinnedComment: d.pinnedComment || null,
+          privacy: "PUBLIC" as const,
+          platformOptions,
+          scheduledAtUtc: effectiveScheduledUtc.toISOString(),
+          timezone: "Asia/Jakarta",
+        });
+      }
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await fetch("/api/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jobs: jobsPayload }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        if (data.validationErrors?.length) {
+          toast.error(data.validationErrors[0].message);
+        } else {
+          toast.error(data.error ?? "Failed to schedule batch.");
+        }
+        return;
+      }
+      toast.success(`Scheduled ${data.count} jobs into the queue.`);
+      router.push("/queue");
+      router.refresh();
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  if (videos.length === 0) {
+    return (
+      <div className="neo-card p-12 text-center space-y-3">
+        <h1 className="text-2xl font-bold text-foreground">No videos in library yet</h1>
+        <p className="text-sm text-muted-foreground">
+          Import your generated projects from the Library page first.
+        </p>
+        <div className="pt-2">
+          <Button size="sm" nativeButton={false} render={<Link href="/library" />}>
+            Open library
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-7">
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div className="space-y-1">
+          <h1 className="text-3xl font-bold tracking-tight text-foreground md:text-4xl">
+            Batch compose
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            Pick multiple reels, set a staggered WIB cadence, verify per-platform metadata, and queue everything at once.
+          </p>
+        </div>
+        <Button
+          onClick={handleSubmit}
+          disabled={submitting || totalJobCount === 0}
+          className="cursor-pointer font-bold"
+        >
+          <Send className="size-4" aria-hidden="true" />
+          <span>
+            {submitting
+              ? scheduleMode === "now"
+                ? "Queuing…"
+                : "Scheduling…"
+              : scheduleMode === "now"
+                ? `Publish now (${intervalMinutes === 0 ? "same time" : `+${intervalMinutes >= 60 ? `${intervalMinutes / 60}h` : `${intervalMinutes}m`}`}, ${totalJobCount} jobs)`
+                : `Schedule all (${intervalMinutes === 0 ? "same time" : `+${intervalMinutes >= 60 ? `${intervalMinutes / 60}h` : `${intervalMinutes}m`}`}, ${totalJobCount} jobs)`}
+          </span>
+        </Button>
+      </div>
+
+      {/* 2-Column Workbench */}
+      <div className="grid gap-6 xl:grid-cols-[310px_minmax(0,1fr)] items-start">
+        {/* Left Sticky Rail */}
+        <aside className="neo-card min-w-0 divide-y-2 divide-border xl:sticky xl:top-20 xl:max-h-[calc(100dvh-6rem)] xl:overflow-y-auto">
+          {/* 1. Video Picker (Channel-Aware 2-Group Layout) */}
+          <div className="p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-foreground">Ready to upload</h2>
+              <span className="tabular-num rounded-base border-2 border-border bg-main px-2 py-0.5 font-mono text-xs font-bold text-main-foreground">
+                {activeEntries.length} / {readyEntries.length}
+              </span>
+            </div>
+
+            {readyEntries.length === 0 ? (
+              <p className="rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
+                All videos are already published on the selected channels. Select another target
+                channel below or import new projects in Library.
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+                {readyEntries.map((entry, idx) => {
+                  const v = entry.video;
+                  const checked = selectedVideoIds.includes(v.id);
+                  const isDragging = draggedVideoId === v.id;
+                  return (
+                    <div
+                      key={v.id}
+                      draggable
+                      onDragStart={() => setDraggedVideoId(v.id)}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        if (draggedVideoId) {
+                          reorderByDrop(draggedVideoId, v.id);
+                        }
+                        setDraggedVideoId(null);
+                      }}
+                      onDragEnd={() => setDraggedVideoId(null)}
+                      className={
+                        isDragging
+                          ? "row-interactive flex items-center gap-2 rounded-base border-2 border-dashed border-border bg-main/30 px-2 py-1.5 text-xs opacity-70"
+                          : "row-interactive flex items-center gap-2 rounded-base border-2 border-border bg-background px-2 py-1.5 text-xs"
+                      }
+                    >
+                      <span
+                        className="cursor-grab text-muted-foreground active:cursor-grabbing"
+                        title="Drag to reorder"
+                        aria-hidden="true"
+                      >
+                        <GripVertical className="size-3.5" />
+                      </span>
+                      <Checkbox
+                        checked={checked}
+                        onCheckedChange={() => toggleVideo(v.id)}
+                        aria-label={`Select ${v.sourceProjectSlug ?? v.originalName}`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-bold text-foreground">
+                          {v.sourceProjectSlug ?? v.originalName}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                          <span className="tabular-num font-mono">
+                            {formatDurationMs(v.durationMs)}
+                          </span>
+                          {v.publishedPlatforms.length > 0 && (
+                            <span className="pill-success rounded-base px-1.5 py-0 text-[10px] font-bold">
+                              Done:{" "}
+                              {v.publishedPlatforms
+                                .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
+                                .join(", ")}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => moveVideo(v.id, -1)}
+                          disabled={idx === 0}
+                          aria-label={`Move ${v.sourceProjectSlug ?? v.originalName} up`}
+                          className="flex size-7 items-center justify-center rounded-base border border-border bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-35 cursor-pointer"
+                        >
+                          <ArrowUp className="size-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => moveVideo(v.id, 1)}
+                          disabled={idx === readyEntries.length - 1}
+                          aria-label={`Move ${v.sourceProjectSlug ?? v.originalName} down`}
+                          className="flex size-7 items-center justify-center rounded-base border border-border bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-35 cursor-pointer"
+                        >
+                          <ArrowDown className="size-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Group 2: Completed on selected channels (read-only visibility) */}
+            {completedEntries.length > 0 && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setCompletedExpanded((prev) => !prev)}
+                  aria-expanded={completedExpanded}
+                  className="flex w-full cursor-pointer items-center justify-between rounded-base border-2 border-border bg-secondary-background px-2.5 py-1.5 text-xs font-bold text-foreground hover:bg-accent"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {completedExpanded ? (
+                      <ChevronDown className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="size-3.5" aria-hidden="true" />
+                    )}
+                    <span>Already published ({completedEntries.length})</span>
+                  </span>
+                  <CheckCircle2 className="size-3.5 text-foreground" aria-hidden="true" />
+                </button>
+
+                {completedExpanded && (
+                  <ul className="mt-1.5 space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                    {completedEntries.map(({ video }) => (
+                      <li
+                        key={video.id}
+                        className="flex items-center justify-between gap-2 rounded-base border-2 border-border bg-muted/60 px-2.5 py-1.5 text-xs"
+                      >
+                        <span className="truncate font-medium text-muted-foreground">
+                          {video.sourceProjectSlug ?? video.originalName}
+                        </span>
+                        <span className="pill-success shrink-0 rounded-base px-1.5 py-0 font-sans text-[10px] font-bold">
+                          {video.publishedPlatforms
+                            .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
+                            .join(", ")}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* 2. Target Channels */}
+          <div className="p-3.5 space-y-2.5">
+            <h2 className="text-sm font-bold text-foreground">Target channels</h2>
+            <div className="space-y-1.5">
+              {ALL_PLATFORMS.map((p) => {
+                const checked = selectedPlatforms.includes(p);
+                const platformAccounts = accounts.filter((a) => a.platform === p);
+                const activeAccount =
+                  platformAccounts.find((a) => a.id === selectedAccountByPlatform[p]) ??
+                  platformAccounts[0];
+                const accountLabels = Object.fromEntries(
+                  platformAccounts.map((a) => [a.id, a.displayName])
+                );
+
+                return (
+                  <div key={p} className="space-y-1">
+                    <label className="row-interactive flex cursor-pointer items-center justify-between gap-2 rounded-base border-2 border-border bg-background px-2.5 py-1.5">
+                      <div className="flex items-center gap-2.5">
+                        <Checkbox
+                          checked={checked}
+                          onCheckedChange={() => togglePlatform(p)}
+                        />
+                        <PlatformBadge platform={p} />
+                      </div>
+                      <span className="truncate text-xs font-medium text-muted-foreground">
+                        {p === "TIKTOK"
+                          ? "Assisted"
+                          : activeAccount
+                            ? platformAccounts.length > 1
+                              ? `${platformAccounts.length} accounts`
+                              : activeAccount.displayName
+                            : "Needs OAuth"}
+                      </span>
+                    </label>
+                    {checked && platformAccounts.length > 1 && activeAccount && (
+                      <Select
+                        items={accountLabels}
+                        value={activeAccount.id}
+                        onValueChange={(val) => {
+                          if (val) {
+                            setSelectedAccountByPlatform((prev) => ({ ...prev, [p]: val }));
+                          }
+                        }}
+                      >
+                        <SelectTrigger
+                          aria-label={`Select ${p} account`}
+                          className="h-8 bg-secondary-background text-foreground text-xs"
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {platformAccounts.map((acc) => (
+                            <SelectItem key={acc.id} value={acc.id}>
+                              {acc.displayName}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 3. Auto-Cadence WIB Timeline */}
+          <div className="p-3.5 space-y-3">
+            <h2 className="text-sm font-bold text-foreground">Schedule cadence (WIB)</h2>
+            <div className="space-y-2.5">
+              <div
+                role="radiogroup"
+                aria-label="Publish timing"
+                className="grid grid-cols-2 gap-1.5 rounded-base border-2 border-border bg-background p-1"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={scheduleMode === "now"}
+                  onClick={() => {
+                    setNowAnchorUtc(new Date());
+                    setScheduleMode("now");
+                  }}
+                  className={
+                    scheduleMode === "now"
+                      ? "h-8 rounded-base border-2 border-border bg-main text-xs font-bold text-main-foreground cursor-pointer"
+                      : "h-8 rounded-base border-2 border-transparent text-xs font-bold text-muted-foreground hover:text-foreground cursor-pointer"
+                  }
+                >
+                  Publish now
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={scheduleMode === "scheduled"}
+                  onClick={() => setScheduleMode("scheduled")}
+                  className={
+                    scheduleMode === "scheduled"
+                      ? "h-8 rounded-base border-2 border-border bg-main text-xs font-bold text-main-foreground cursor-pointer"
+                      : "h-8 rounded-base border-2 border-transparent text-xs font-bold text-muted-foreground hover:text-foreground cursor-pointer"
+                  }
+                >
+                  Schedule
+                </button>
+              </div>
+
+              {scheduleMode === "scheduled" ? (
+                <div className="space-y-1.5">
+                  <Label htmlFor="start-wib" className="text-xs font-bold">
+                    First publish slot (WIB)
+                  </Label>
+                  <Input
+                    id="start-wib"
+                    type="datetime-local"
+                    value={startWib}
+                    onChange={(e) => setStartWib(e.target.value)}
+                    className="text-xs"
+                  />
+                </div>
+              ) : (
+                <p className="rounded-base border-2 border-border bg-background px-2.5 py-2 text-xs text-muted-foreground">
+                  First video queues immediately. Subsequent videos stagger by the interval below.
+                </p>
+              )}
+
+              <div className="space-y-1.5">
+                <Label htmlFor="interval-select" className="text-xs font-bold">
+                  Interval between videos
+                </Label>
+                <Select
+                  items={INTERVAL_LABELS}
+                  value={String(intervalMinutes)}
+                  onValueChange={(val) => {
+                    if (val !== null) setIntervalMinutes(Number(val));
+                  }}
+                >
+                  <SelectTrigger
+                    id="interval-select"
+                    className="bg-secondary-background text-foreground text-xs"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="0">Same time</SelectItem>
+                    <SelectItem value="5">Every 5 minutes</SelectItem>
+                    <SelectItem value="10">Every 10 minutes</SelectItem>
+                    <SelectItem value="15">Every 15 minutes</SelectItem>
+                    <SelectItem value="30">Every 30 minutes</SelectItem>
+                    <SelectItem value="60">Every 1 hour</SelectItem>
+                    <SelectItem value="360">Every 6 hours</SelectItem>
+                    <SelectItem value="720">Every 12 hours</SelectItem>
+                    <SelectItem value="1440">Every 1 day (24h)</SelectItem>
+                    <SelectItem value="2880">Every 2 days (48h)</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
+            {computedSchedule.length > 0 && (
+              <ol className="space-y-2 border-t-2 border-border pt-3">
+                {computedSchedule.map(({ video, scheduledAtUtc }, idx) => (
+                  <li key={video.id} className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="truncate font-bold text-foreground">
+                      {idx + 1}. {video.sourceProjectSlug ?? video.originalName}
+                    </span>
+                    <span className="tabular-num font-mono shrink-0 font-bold text-foreground">
+                      {scheduleMode === "now" && idx === 0
+                        ? "Now"
+                        : utcToJakartaLocalInput(scheduledAtUtc).replace("T", " ")}
+                    </span>
+                  </li>
+                ))}
+              </ol>
+            )}
+          </div>
+        </aside>
+
+        {/* Right Editorial Workspace */}
+        <section className="space-y-6 min-w-0">
+          {computedSchedule.length === 0 ? (
+            <div className="neo-card flex flex-col items-center justify-center gap-3 p-12 text-center">
+              <CheckCircle2 className="size-8 text-foreground" aria-hidden="true" />
+              <h2 className="text-lg font-bold text-foreground">
+                {readyEntries.length === 0 && completedEntries.length > 0
+                  ? "All videos are already published on the selected channels"
+                  : "No videos selected"}
+              </h2>
+              <p className="max-w-[48ch] text-xs text-muted-foreground">
+                {readyEntries.length === 0 && completedEntries.length > 0
+                  ? "Check another target channel on the left (such as Facebook or Instagram), expand Already published to review history, or import new videos from Library."
+                  : "Select at least one video in Ready to upload on the left to edit metadata and schedule."}
+              </p>
+              <div className="pt-1">
+                <Button size="sm" nativeButton={false} render={<Link href="/library" />}>
+                  Open library
+                </Button>
+              </div>
+            </div>
+          ) : (
+            computedSchedule.map(({ video, pendingPlatforms, skippedPlatforms, scheduledAtUtc }, idx) => {
+              const d = drafts[video.id];
+              const issues = pendingPlatforms.flatMap((platform) => {
+                const { title, caption } = resolvePlatformDraftCopy(d, video.kit, platform);
+                return validateForPlatform({
+                  platform,
+                  durationMs: video.durationMs,
+                  width: video.width,
+                  height: video.height,
+                  title,
+                  caption,
+                  attributionText: d.attributionText,
+                  scheduledAt: scheduledAtUtc,
+                  platformOptions:
+                    platform === "FACEBOOK" ? { postMode: d.facebookPostMode } : {},
+                }).map((issue) => ({ ...issue, platform }));
+              });
+
+              const blockingErrors = issues.filter((i) => i.level === "error");
+              const warnings = issues.filter((i) => i.level === "warning");
+
+              return (
+                <article key={video.id} className="neo-card overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 border-border bg-background px-5 py-4">
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      {video.thumbnail9x16Path && (
+                        <div className="media-frame h-14 w-9 shrink-0 rounded-base border-2 border-border">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={`/api/media/stream/${video.thumbnail9x16Path}`}
+                            alt=""
+                            loading={idx === 0 ? "eager" : "lazy"}
+                            fetchPriority={idx === 0 ? "high" : undefined}
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
+                      )}
+                      <div className="min-w-0 space-y-0.5">
+                        <h2 className="text-base font-bold text-foreground truncate">
+                          Slot {idx + 1}: {video.sourceProjectSlug ?? video.originalName}
+                        </h2>
+                        <div className="tabular-num flex flex-wrap items-center gap-3 text-xs font-medium text-muted-foreground">
+                          <span>
+                            {scheduleMode === "now" && idx === 0
+                              ? "Publish now (immediate)"
+                              : `${utcToJakartaLocalInput(scheduledAtUtc).replace("T", " ")} WIB`}
+                          </span>
+                          <span>Duration {formatDurationMs(video.durationMs)}</span>
+                          {skippedPlatforms.length > 0 && (
+                            <span className="pill-info rounded-base px-2 py-0.5 text-[11px] font-bold">
+                              Auto-skipping published:{" "}
+                              {skippedPlatforms
+                                .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
+                                .join(", ")}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                  {blockingErrors.length === 0 ? (
+                    <span className="pill-success inline-flex items-center gap-1.5 rounded-base px-2.5 py-0.5 text-xs font-bold">
+                      <Check className="size-3.5" aria-hidden="true" />
+                      Ready to queue
+                    </span>
+                  ) : (
+                    <span className="pill-error inline-flex items-center gap-1.5 rounded-base px-2.5 py-0.5 text-xs font-bold">
+                      <AlertTriangle className="size-3.5" aria-hidden="true" />
+                      {blockingErrors.length} blocking issue
+                    </span>
+                  )}
+                </div>
+
+                <div className="p-5 space-y-5">
+                  <Tabs defaultValue="youtube" className="w-full">
+                    <TabsList className="flex flex-wrap h-auto">
+                      <TabsTrigger value="youtube" className="text-xs cursor-pointer">
+                        YouTube Shorts
+                      </TabsTrigger>
+                      <TabsTrigger value="facebook" className="text-xs cursor-pointer">
+                        Facebook
+                      </TabsTrigger>
+                      <TabsTrigger value="instagram" className="text-xs cursor-pointer">
+                        Instagram
+                      </TabsTrigger>
+                      <TabsTrigger value="options" className="text-xs cursor-pointer">
+                        Options &amp; credits
+                      </TabsTrigger>
+                    </TabsList>
+
+                    <TabsContent value="youtube" className="space-y-4 pt-3">
+                      <div className="grid gap-4 xl:grid-cols-2">
+                        {video.kit && video.kit.titleVariants.length > 0 && (
+                          <div className="min-w-0 space-y-1.5">
+                            <Label htmlFor={`yt-variant-${video.id}`} className="text-xs font-bold">
+                              YouTube title variant (from metadata.md)
+                            </Label>
+                            <Select
+                              value={d.youtubeTitle}
+                              onValueChange={(val) => {
+                                if (val) updateDraft(video.id, { youtubeTitle: val });
+                              }}
+                            >
+                              <SelectTrigger
+                                id={`yt-variant-${video.id}`}
+                                className="bg-secondary-background text-foreground text-xs"
+                              >
+                                <SelectValue placeholder="Choose YouTube title variant" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {video.kit.titleVariants.map((variant, i) => (
+                                  <SelectItem key={i} value={variant}>
+                                    Variant {i + 1}: {variant}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )}
+
+                        <div className="min-w-0 space-y-1.5">
+                          <div className="flex items-baseline justify-between">
+                            <Label htmlFor={`yt-title-${video.id}`} className="text-xs font-bold">
+                              YouTube title
+                            </Label>
+                            <span
+                              className={
+                                d.youtubeTitle.length > 100
+                                  ? "tabular-num font-mono text-xs font-bold text-destructive"
+                                  : "tabular-num font-mono text-xs text-muted-foreground"
+                              }
+                            >
+                              {d.youtubeTitle.length} / 100
+                            </span>
+                          </div>
+                          <Input
+                            id={`yt-title-${video.id}`}
+                            value={d.youtubeTitle}
+                            aria-invalid={d.youtubeTitle.length > 100}
+                            onChange={(e) =>
+                              updateDraft(video.id, { youtubeTitle: e.target.value })
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label htmlFor={`yt-desc-${video.id}`} className="text-xs font-bold">
+                          YouTube Shorts description
+                        </Label>
+                        <Textarea
+                          id={`yt-desc-${video.id}`}
+                          rows={4}
+                          value={d.youtubeCaption}
+                          onChange={(e) =>
+                            updateDraft(video.id, { youtubeCaption: e.target.value })
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor={`yt-tags-${video.id}`} className="text-xs font-bold">
+                          YouTube Studio tags (comma-separated)
+                        </Label>
+                        <Input
+                          id={`yt-tags-${video.id}`}
+                          value={d.youtubeTags}
+                          onChange={(e) =>
+                            updateDraft(video.id, { youtubeTags: e.target.value })
+                          }
+                        />
+                      </div>
+                    </TabsContent>
+
+                    <TabsContent value="facebook" className="space-y-4 pt-3">
+                      <div className="grid gap-4 xl:grid-cols-2">
+                        {video.kit && video.kit.titleVariants.length > 0 && (
+                          <div className="min-w-0 space-y-1.5">
+                            <Label htmlFor={`fb-variant-${video.id}`} className="text-xs font-bold">
+                              Facebook title variant (from metadata.md)
+                            </Label>
+                            <Select
+                              value={d.facebookTitle}
+                              onValueChange={(val) => {
+                                if (val) updateDraft(video.id, { facebookTitle: val });
+                              }}
+                            >
+                              <SelectTrigger
+                                id={`fb-variant-${video.id}`}
+                                className="bg-secondary-background text-foreground text-xs"
+                              >
+                                <SelectValue placeholder="Choose Facebook title variant" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {video.kit.titleVariants.map((variant, i) => (
+                                  <SelectItem key={i} value={variant}>
+                                    Variant {i + 1}: {variant}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )}
+
+                        <div className="min-w-0 space-y-1.5">
+                          <div className="flex items-baseline justify-between">
+                            <Label htmlFor={`fb-title-${video.id}`} className="text-xs font-bold">
+                              Facebook title
+                            </Label>
+                            <span
+                              className={
+                                d.facebookTitle.length > 255
+                                  ? "tabular-num font-mono text-xs font-bold text-destructive"
+                                  : "tabular-num font-mono text-xs text-muted-foreground"
+                              }
+                            >
+                              {d.facebookTitle.length} / 255
+                            </span>
+                          </div>
+                          <Input
+                            id={`fb-title-${video.id}`}
+                            value={d.facebookTitle}
+                            aria-invalid={d.facebookTitle.length > 255}
+                            onChange={(e) =>
+                              updateDraft(video.id, { facebookTitle: e.target.value })
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between">
+                          <Label htmlFor={`fb-cap-${video.id}`} className="text-xs font-bold">
+                            Facebook caption
+                          </Label>
+                          <span
+                            className={
+                              d.facebookCaption.length > 2200
+                                ? "tabular-num font-mono text-xs font-bold text-destructive"
+                                : "tabular-num font-mono text-xs text-muted-foreground"
+                            }
+                          >
+                            {d.facebookCaption.length} / 2200
+                          </span>
+                        </div>
+                        <Textarea
+                          id={`fb-cap-${video.id}`}
+                          rows={4}
+                          value={d.facebookCaption}
+                          aria-invalid={d.facebookCaption.length > 2200}
+                          onChange={(e) =>
+                            updateDraft(video.id, { facebookCaption: e.target.value })
+                          }
+                        />
+                      </div>
+                    </TabsContent>
+
+                    <TabsContent value="instagram" className="space-y-4 pt-3">
+                      {video.kit && video.kit.titleVariants.length > 0 && (
+                        <div className="space-y-1.5">
+                          <Label htmlFor={`ig-variant-${video.id}`} className="text-xs font-bold">
+                            Prepend title variant as line 1 (optional)
+                          </Label>
+                          <Select
+                            value={
+                              video.kit.titleVariants.find((v) =>
+                                d.instagramCaption.trim().startsWith(v.trim())
+                              ) ?? ""
+                            }
+                            onValueChange={(val) => {
+                              if (val && video.kit) {
+                                updateDraft(video.id, {
+                                  instagramCaption: applyVariantToInstagramCaption(
+                                    d.instagramCaption,
+                                    val,
+                                    video.kit.titleVariants
+                                  ),
+                                });
+                              }
+                            }}
+                          >
+                            <SelectTrigger
+                              id={`ig-variant-${video.id}`}
+                              className="bg-secondary-background text-foreground text-xs"
+                            >
+                              <SelectValue placeholder="Keep caption hook as-is, or pick a variant for line 1" />
+                            </SelectTrigger>
+                            <SelectContent>
+                              {video.kit.titleVariants.map((variant, i) => (
+                                <SelectItem key={i} value={variant}>
+                                  Variant {i + 1}: {variant}
+                                </SelectItem>
+                              ))}
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between">
+                          <Label htmlFor={`ig-cap-${video.id}`} className="text-xs font-bold">
+                            Instagram Reels caption
+                          </Label>
+                          <span
+                            className={
+                              d.instagramCaption.length > 2200
+                                ? "tabular-num font-mono text-xs font-bold text-destructive"
+                                : "tabular-num font-mono text-xs text-muted-foreground"
+                            }
+                          >
+                            {d.instagramCaption.length} / 2200
+                          </span>
+                        </div>
+                        <Textarea
+                          id={`ig-cap-${video.id}`}
+                          rows={4}
+                          value={d.instagramCaption}
+                          aria-invalid={d.instagramCaption.length > 2200}
+                          onChange={(e) =>
+                            updateDraft(video.id, { instagramCaption: e.target.value })
+                          }
+                        />
+                        <p className="text-[11px] text-muted-foreground">
+                          Instagram Reels has no separate API title field; line 1 of this caption acts as the hook. Also used for assisted TikTok copy.
+                        </p>
+                      </div>
+                    </TabsContent>
+
+                    <TabsContent value="options" className="space-y-4 pt-3">
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <Label htmlFor={`pinned-${video.id}`} className="text-xs font-bold">
+                            First comment (YouTube, Facebook, Instagram)
+                          </Label>
+                          <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-foreground">
+                            <Checkbox
+                              checked={d.autoPostComment && Boolean(d.pinnedComment.trim())}
+                              disabled={!d.pinnedComment.trim()}
+                              onCheckedChange={(v) =>
+                                updateDraft(video.id, { autoPostComment: Boolean(v) })
+                              }
+                            />
+                            <span>Auto-post after publish</span>
+                          </label>
+                        </div>
+                        <Textarea
+                          id={`pinned-${video.id}`}
+                          rows={2}
+                          placeholder="Optional first comment posted automatically once the video goes live"
+                          value={d.pinnedComment}
+                          onChange={(e) => {
+                            const nextText = e.target.value;
+                            updateDraft(video.id, {
+                              pinnedComment: nextText,
+                              ...(nextText.trim() && !d.pinnedComment.trim()
+                                ? { autoPostComment: true }
+                                : {}),
+                            });
+                          }}
+                        />
+                      </div>
+
+                      <div className="grid gap-4 border-t-2 border-border pt-3 xl:grid-cols-2">
+                        <div className="min-w-0 space-y-1.5">
+                          <Label htmlFor={`fb-mode-${video.id}`} className="text-xs font-bold">
+                            Facebook upload mode
+                          </Label>
+                          <Select
+                            items={FB_MODE_LABELS}
+                            value={d.facebookPostMode}
+                            onValueChange={(val) => {
+                              if (val === "REELS" || val === "VIDEO") {
+                                updateDraft(video.id, { facebookPostMode: val });
+                              }
+                            }}
+                          >
+                            <SelectTrigger
+                              id={`fb-mode-${video.id}`}
+                              className="bg-secondary-background text-foreground text-xs"
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="REELS">
+                                Facebook Reels API (strict 3–90s)
+                              </SelectItem>
+                              <SelectItem value="VIDEO">
+                                Page Video Fallback (&gt; 90s supported)
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+
+                        <div className="space-y-1.5">
+                          <Label htmlFor={`attr-${video.id}`} className="text-xs font-bold">
+                            Required audio attribution (CC BY 3.0)
+                          </Label>
+                          <Input
+                            id={`attr-${video.id}`}
+                            value={d.attributionText}
+                            placeholder="Leave blank if all audio is CC0 / synthesized"
+                            onChange={(e) =>
+                              updateDraft(video.id, { attributionText: e.target.value })
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-5 border-t-2 border-border pt-3 text-xs">
+                        <label className="flex cursor-pointer items-center gap-2 font-bold text-foreground">
+                          <Checkbox
+                            checked={d.youtubeUploadThumbnail}
+                            disabled={!video.thumbnail16x9Path && !video.thumbnail9x16Path}
+                            onCheckedChange={(v) =>
+                              updateDraft(video.id, { youtubeUploadThumbnail: Boolean(v) })
+                            }
+                          />
+                          <span>Upload custom YouTube thumbnail</span>
+                        </label>
+                        <label className="flex cursor-pointer items-center gap-2 font-bold text-foreground">
+                          <Checkbox
+                            checked={d.youtubeUploadCaptions}
+                            disabled={!video.subtitlePath}
+                            onCheckedChange={(v) =>
+                              updateDraft(video.id, { youtubeUploadCaptions: Boolean(v) })
+                            }
+                          />
+                          <span>Upload .srt captions to YouTube</span>
+                        </label>
+                      </div>
+                    </TabsContent>
+                  </Tabs>
+
+                  {(blockingErrors.length > 0 || warnings.length > 0) && (
+                    <div className="space-y-2 border-t-2 border-border pt-4 text-xs">
+                      {blockingErrors.map((err, i) => (
+                        <div
+                          key={`e-${i}`}
+                          className="pill-error flex items-start gap-2 rounded-base px-3 py-2 font-medium"
+                        >
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            <strong>{err.platform}:</strong> {err.message}
+                          </span>
+                        </div>
+                      ))}
+                      {warnings.map((w, i) => (
+                        <div
+                          key={`w-${i}`}
+                          className="pill-warning flex items-start gap-2 rounded-base px-3 py-2 font-medium"
+                        >
+                          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                          <span>
+                            <strong>{w.platform}:</strong> {w.message}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </article>
+            );
+          })
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

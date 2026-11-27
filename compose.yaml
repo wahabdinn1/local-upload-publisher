@@ -1,0 +1,64 @@
+services:
+  migrate:
+    profiles: ["migrate"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    command: ["pnpm", "db:migrate-deploy"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: file:/app/data/social-publisher.db
+      TZ: Asia/Jakarta
+    volumes:
+      - app-data:/app/data
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    command: ["node", "server.js"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: file:/app/data/social-publisher.db
+      MEDIA_ROOT: /app/media
+      HUBZ_PROJECTS_ROOT: /app/projects,/app/toolkit-projects
+      TZ: Asia/Jakarta
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - app-data:/app/data
+      - ./media:/app/media
+      - ${HUBZ_PROJECTS_HOST_PATH:-C:/Users/habdinn/Documents/hubz-video/projects}:/app/projects:ro
+      - ${HUBZ_TOOLKIT_PROJECTS_HOST_PATH:-C:/Users/habdinn/Documents/hubz-video/claude-code-video-toolkit/projects}:/app/toolkit-projects:ro
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    command: ["node", "dist/worker/main.mjs"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: file:/app/data/social-publisher.db
+      MEDIA_ROOT: /app/media
+      HUBZ_PROJECTS_ROOT: /app/projects,/app/toolkit-projects
+      TZ: Asia/Jakarta
+      WORKER_POLL_INTERVAL_MS: "5000"
+      WORKER_CONCURRENCY: "1"
+    volumes:
+      - app-data:/app/data
+      - ./media:/app/media
+      - ${HUBZ_PROJECTS_HOST_PATH:-C:/Users/habdinn/Documents/hubz-video/projects}:/app/projects:ro
+      - ${HUBZ_TOOLKIT_PROJECTS_HOST_PATH:-C:/Users/habdinn/Documents/hubz-video/claude-code-video-toolkit/projects}:/app/toolkit-projects:ro
+    restart: unless-stopped
+    depends_on:
+      - web
+
+volumes:
+  app-data:

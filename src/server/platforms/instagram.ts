@@ -1,0 +1,754 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { signMediaAsset } from "@/lib/crypto";
+import { getEnv, getMediaRoot } from "@/lib/env";
+import { getValidMetaAccountToken, markMetaAccountReauthRequired } from "@/lib/oauth/meta";
+import { prisma } from "@/lib/prisma";
+import { PlatformApiError } from "../publishing/retry";
+import { validateForPlatform } from "../publishing/validation";
+import {
+  classifyMetaGraphError,
+  combineCaptionWithAttribution,
+  type MetaGraphErrorPayload,
+  probeMetaRuploadProgress,
+  throwMetaGraphError,
+  uploadFileToMetaRupload,
+} from "./meta-common";
+import type { PlatformAdapter, PublishInput, PublishResult } from "./types";
+
+const execFileAsync = promisify(execFile);
+
+// rupload.facebook.com/ig-api-upload enforces a strict ~30s per-request edge timeout.
+// Keeping direct binary uploads <= 4.2 MB gives ~2x safety margin even on 150-300 KB/s home links.
+const MAX_IG_RUPLOAD_DIRECT_BYTES = 4.2 * 1024 * 1024;
+const TARGET_IG_RUPLOAD_BYTES = 3.8 * 1024 * 1024;
+
+export type InstagramStreamProbe = {
+  sizeBytes: number;
+  width?: number | null;
+  height?: number | null;
+  videoPixFmt?: string | null;
+  videoCodec?: string | null;
+  videoBitrate?: number | null;
+  videoDurationSec?: number | null;
+  colorRange?: string | null;
+  colorSpace?: string | null;
+  audioCodec?: string | null;
+  audioBitrate?: number | null;
+  audioSampleRate?: number | null;
+  audioDurationSec?: number | null;
+};
+
+const MAX_IG_TUNNEL_SWEETSPOT_VIDEO_BITRATE = 8_000_000;
+
+export function needsInstagramTunnelHdNormalization(probe: InstagramStreamProbe): boolean {
+  if (probe.videoCodec && probe.videoCodec.toLowerCase() !== "h264") return true;
+  if (probe.videoPixFmt && probe.videoPixFmt.toLowerCase() !== "yuv420p") return true;
+  if (probe.colorRange && probe.colorRange.toLowerCase() === "pc") return true;
+  if (
+    probe.colorSpace &&
+    probe.colorSpace.toLowerCase() !== "bt709" &&
+    probe.colorSpace.toLowerCase() !== "unknown"
+  ) {
+    return true;
+  }
+  if (probe.videoBitrate && probe.videoBitrate > MAX_IG_TUNNEL_SWEETSPOT_VIDEO_BITRATE) {
+    return true;
+  }
+  if (
+    (probe.width != null && probe.width > 1080) ||
+    (probe.height != null && probe.height > 1920)
+  ) {
+    return true;
+  }
+  if (probe.audioCodec && probe.audioCodec.toLowerCase() !== "aac") return true;
+  if (probe.audioBitrate && probe.audioBitrate > 140_000) return true;
+  if (probe.audioSampleRate && probe.audioSampleRate !== 48_000) return true;
+  if (
+    probe.videoDurationSec != null &&
+    probe.audioDurationSec != null &&
+    Math.abs(probe.videoDurationSec - probe.audioDurationSec) > 0.05
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function buildInstagramTunnelHdFfmpegArgs(
+  inputPath: string,
+  outputPath: string
+): string[] {
+  return [
+    "-y",
+    "-loglevel",
+    "error",
+    "-i",
+    inputPath,
+    "-vf",
+    "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,format=yuv420p",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "medium",
+    "-crf",
+    "19",
+    "-maxrate",
+    "6000k",
+    "-bufsize",
+    "12000k",
+    "-profile:v",
+    "high",
+    "-level",
+    "4.2",
+    "-g",
+    "60",
+    "-keyint_min",
+    "60",
+    "-sc_threshold",
+    "0",
+    "-x264-params",
+    "open-gop=0",
+    "-pix_fmt",
+    "yuv420p",
+    "-color_range",
+    "tv",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-ar",
+    "48000",
+    "-ac",
+    "2",
+    "-shortest",
+    "-movflags",
+    "+faststart",
+    "-use_editlist",
+    "0",
+    outputPath,
+  ];
+}
+
+export function computeInstagramEncodingTarget(durationMs: number | null | undefined): {
+  videoMaxrateKbps: number;
+  videoBufsizeKbps: number;
+  audioBitrateKbps: number;
+  scaleFilter: string;
+} {
+  const durationSec =
+    durationMs != null && Number.isFinite(durationMs) && durationMs > 0
+      ? Math.max(5, durationMs / 1000)
+      : 60;
+  const audioBitrateKbps = durationSec > 75 ? 64 : 96;
+  const totalBudgetKbps = Math.floor((TARGET_IG_RUPLOAD_BYTES * 8) / 1000 / durationSec);
+  const videoMaxrateKbps = Math.max(240, Math.min(1200, totalBudgetKbps - audioBitrateKbps));
+  const scaleFilter =
+    durationSec > 80
+      ? "scale=540:960:force_original_aspect_ratio=decrease:flags=lanczos"
+      : "scale=720:1280:force_original_aspect_ratio=decrease:flags=lanczos";
+  return {
+    videoMaxrateKbps,
+    videoBufsizeKbps: videoMaxrateKbps * 2,
+    audioBitrateKbps,
+    scaleFilter,
+  };
+}
+
+export function needsInstagramNormalization(probe: InstagramStreamProbe): boolean {
+  if (probe.sizeBytes > MAX_IG_RUPLOAD_DIRECT_BYTES) return true;
+  if (probe.videoCodec && probe.videoCodec.toLowerCase() !== "h264") return true;
+  if (probe.videoPixFmt && probe.videoPixFmt.toLowerCase() !== "yuv420p") return true;
+  if (probe.audioCodec && probe.audioCodec.toLowerCase() !== "aac") return true;
+  if (probe.audioBitrate && probe.audioBitrate > 140_000) return true;
+  if (
+    probe.videoDurationSec != null &&
+    probe.audioDurationSec != null &&
+    Math.abs(probe.videoDurationSec - probe.audioDurationSec) > 0.05
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function probeMp4ForInstagram(
+  filePath: string,
+  sizeBytes: number
+): Promise<InstagramStreamProbe> {
+  try {
+    const { stdout } = await execFileAsync("ffprobe", [
+      "-v",
+      "quiet",
+      "-print_format",
+      "json",
+      "-show_streams",
+      filePath,
+    ]);
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{
+        codec_type?: string;
+        codec_name?: string;
+        width?: number;
+        height?: number;
+        pix_fmt?: string;
+        bit_rate?: string;
+        duration?: string;
+        color_range?: string;
+        color_space?: string;
+        sample_rate?: string;
+      }>;
+    };
+    const v = parsed.streams?.find((s) => s.codec_type === "video");
+    const a = parsed.streams?.find((s) => s.codec_type === "audio");
+    return {
+      sizeBytes,
+      width: typeof v?.width === "number" ? v.width : null,
+      height: typeof v?.height === "number" ? v.height : null,
+      videoPixFmt: v?.pix_fmt ?? null,
+      videoCodec: v?.codec_name ?? null,
+      videoBitrate: v?.bit_rate ? Number(v.bit_rate) : null,
+      videoDurationSec: v?.duration ? Number(v.duration) : null,
+      colorRange: v?.color_range ?? null,
+      colorSpace: v?.color_space ?? null,
+      audioCodec: a?.codec_name ?? null,
+      audioBitrate: a?.bit_rate ? Number(a.bit_rate) : null,
+      audioSampleRate: a?.sample_rate ? Number(a.sample_rate) : null,
+      audioDurationSec: a?.duration ? Number(a.duration) : null,
+    };
+  } catch {
+    return { sizeBytes };
+  }
+}
+
+async function prepareInstagramUploadFile(
+  inputPath: string,
+  originalSizeBytes: number,
+  durationMs: number | null | undefined
+): Promise<{ uploadPath: string; uploadSizeBytes: number; cleanupPath: string | null }> {
+  const probe = await probeMp4ForInstagram(inputPath, originalSizeBytes);
+  if (!needsInstagramNormalization(probe)) {
+    return { uploadPath: inputPath, uploadSizeBytes: originalSizeBytes, cleanupPath: null };
+  }
+
+  const effectiveDurationMs =
+    durationMs ?? (probe.videoDurationSec ? probe.videoDurationSec * 1000 : null);
+  const target = computeInstagramEncodingTarget(effectiveDurationMs);
+
+  const tmpOut = path.join(
+    os.tmpdir(),
+    `hubz-ig-reel-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`
+  );
+
+  try {
+    await execFileAsync(
+      "ffmpeg",
+      [
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        inputPath,
+        "-vf",
+        target.scaleFilter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "26",
+        "-maxrate",
+        `${target.videoMaxrateKbps}k`,
+        "-bufsize",
+        `${target.videoBufsizeKbps}k`,
+        "-profile:v",
+        "high",
+        "-level",
+        "4.0",
+        "-g",
+        "60",
+        "-x264-params",
+        "open-gop=0",
+        "-pix_fmt",
+        "yuv420p",
+        "-color_range",
+        "tv",
+        "-r",
+        "30",
+        "-c:a",
+        "aac",
+        "-b:a",
+        `${target.audioBitrateKbps}k`,
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-shortest",
+        "-movflags",
+        "+faststart",
+        tmpOut,
+      ],
+      { maxBuffer: 10 * 1024 * 1024 }
+    );
+    const outStat = fs.statSync(/*turbopackIgnore: true*/ tmpOut);
+    return {
+      uploadPath: tmpOut,
+      uploadSizeBytes: outStat.size,
+      cleanupPath: tmpOut,
+    };
+  } catch {
+    fs.rmSync(/*turbopackIgnore: true*/ tmpOut, { force: true });
+    return { uploadPath: inputPath, uploadSizeBytes: originalSizeBytes, cleanupPath: null };
+  }
+}
+
+export function buildInstagramContainerParams(opts: {
+  caption: string;
+  attributionText?: string | null;
+  shareToFeed?: boolean;
+  thumbOffsetMs?: number;
+  coverUrl?: string | null;
+  videoUrl?: string | null;
+}): Record<string, string> {
+  const fullCaption = combineCaptionWithAttribution(opts.caption, opts.attributionText, 2200);
+  const params: Record<string, string> = {
+    media_type: "REELS",
+    caption: fullCaption,
+    share_to_feed: opts.shareToFeed === false ? "false" : "true",
+  };
+
+  if (opts.videoUrl && opts.videoUrl.trim()) {
+    params.video_url = opts.videoUrl.trim();
+  } else {
+    params.upload_type = "resumable";
+  }
+
+  if (opts.coverUrl && opts.coverUrl.trim()) {
+    params.cover_url = opts.coverUrl.trim();
+  } else if (
+    typeof opts.thumbOffsetMs === "number" &&
+    Number.isFinite(opts.thumbOffsetMs) &&
+    opts.thumbOffsetMs >= 0
+  ) {
+    params.thumb_offset = String(Math.round(opts.thumbOffsetMs));
+  }
+
+  return params;
+}
+
+export async function pollInstagramContainerUntilReady(opts: {
+  containerId: string;
+  accessToken: string;
+  graphVersion: string;
+  pollIntervalMs?: number;
+  maxPolls?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<void> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const pollIntervalMs = opts.pollIntervalMs ?? 5000;
+  const maxPolls = opts.maxPolls ?? 120;
+
+  for (let i = 0; i < maxPolls; i++) {
+    const url = new URL(
+      `https://graph.facebook.com/${opts.graphVersion}/${opts.containerId}`
+    );
+    url.searchParams.set("fields", "status_code,status");
+    url.searchParams.set("access_token", opts.accessToken);
+
+    const res = await fetchImpl(url.toString());
+    const data = (await res.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+      status_code?: string;
+      status?: string;
+    };
+
+    if (!res.ok || data.error) {
+      throwMetaGraphError(res.status, data, "Instagram container status check failed");
+    }
+
+    const code = data.status_code;
+    if (code === "FINISHED" || code === "PUBLISHED") {
+      return;
+    }
+    if (code === "ERROR" || code === "EXPIRED") {
+      throw new PlatformApiError({
+        message: `Instagram container failed processing (${code}${data.status ? `: ${data.status}` : ""}).`,
+        code: `IG_CONTAINER_${code}`,
+        retryable: false,
+      });
+    }
+
+    if (i < maxPolls - 1) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+  }
+
+  throw new PlatformApiError({
+    message: "Timed out waiting for Instagram Reels container to finish processing.",
+    code: "IG_CONTAINER_TIMEOUT",
+    retryable: true,
+  });
+}
+
+type SavedInstagramContainer = {
+  containerId: string;
+  uploadUrl: string;
+};
+
+function parseSavedContainer(raw: string | null | undefined): SavedInstagramContainer | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<SavedInstagramContainer>;
+    if (parsed.containerId && parsed.uploadUrl) {
+      return { containerId: parsed.containerId, uploadUrl: parsed.uploadUrl };
+    }
+  } catch {
+    // ignore malformed container data
+  }
+  return null;
+}
+
+async function prepareInstagramTunnelHdFile(
+  inputPath: string,
+  originalSizeBytes: number,
+  videoId: string
+): Promise<{
+  uploadPath: string;
+  uploadSizeBytes: number;
+  cleanupPath: string | null;
+  usedHdDerivative: boolean;
+}> {
+  const probe = await probeMp4ForInstagram(inputPath, originalSizeBytes);
+  if (!needsInstagramTunnelHdNormalization(probe)) {
+    return {
+      uploadPath: inputPath,
+      uploadSizeBytes: originalSizeBytes,
+      cleanupPath: null,
+      usedHdDerivative: false,
+    };
+  }
+
+  const derivativesDir = path.join(/*turbopackIgnore: true*/ getMediaRoot(), "derivatives");
+  fs.mkdirSync(/*turbopackIgnore: true*/ derivativesDir, { recursive: true });
+  const outPath = path.join(/*turbopackIgnore: true*/ derivativesDir, `ig-hd-${videoId}.mp4`);
+
+  try {
+    await execFileAsync("ffmpeg", buildInstagramTunnelHdFfmpegArgs(inputPath, outPath), {
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    const outStat = fs.statSync(/*turbopackIgnore: true*/ outPath);
+    return {
+      uploadPath: outPath,
+      uploadSizeBytes: outStat.size,
+      cleanupPath: outPath,
+      usedHdDerivative: true,
+    };
+  } catch {
+    fs.rmSync(/*turbopackIgnore: true*/ outPath, { force: true });
+    return {
+      uploadPath: inputPath,
+      uploadSizeBytes: originalSizeBytes,
+      cleanupPath: null,
+      usedHdDerivative: false,
+    };
+  }
+}
+
+async function resolveOptionalInstagramPublicMediaUrls(
+  videoId: string,
+  hasThumbnail9x16: boolean,
+  preferHdDerivative = false
+): Promise<{ videoUrl: string | null; coverUrl: string | null }> {
+  const rows = await prisma.appSetting
+    .findMany({
+      where: {
+        key: {
+          in: ["publicMediaBaseUrl", "enableInstagramTunnel", "worker.activeTunnelUrl"],
+        },
+      },
+    })
+    .catch(() => []);
+  const map = new Map(rows.map((r) => [r.key, r.value]));
+  const manualBase = map.get("publicMediaBaseUrl")?.trim() ?? "";
+  const tunnelEnabled = map.get("enableInstagramTunnel") === "true";
+  const activeTunnel = tunnelEnabled ? (map.get("worker.activeTunnelUrl")?.trim() ?? "") : "";
+  const baseUrl = manualBase || activeTunnel;
+  if (!baseUrl) return { videoUrl: null, coverUrl: null };
+  try {
+    const { expires, signature } = signMediaAsset(videoId);
+    const cleanBase = baseUrl.replace(/\/+$/, "");
+    const sigParam = encodeURIComponent(signature);
+    const videoKindParam = preferHdDerivative ? "kind=ig-hd&" : "";
+    return {
+      videoUrl: `${cleanBase}/media/${videoId}?${videoKindParam}expires=${expires}&signature=${sigParam}`,
+      coverUrl: hasThumbnail9x16
+        ? `${cleanBase}/media/${videoId}?kind=cover&expires=${expires}&signature=${sigParam}`
+        : null,
+    };
+  } catch {
+    return { videoUrl: null, coverUrl: null };
+  }
+}
+
+export const instagramAdapter: PlatformAdapter = {
+  platform: "INSTAGRAM",
+
+  validate(input: PublishInput) {
+    return validateForPlatform({
+      platform: "INSTAGRAM",
+      durationMs: input.durationMs,
+      width: input.width,
+      height: input.height,
+      title: input.title,
+      caption: input.caption,
+      attributionText: input.attributionText,
+      scheduledAt: input.scheduledAt,
+      platformOptions: input.platformOptions,
+    });
+  },
+
+  async publishOrSchedule(input: PublishInput): Promise<PublishResult> {
+    const issues = this.validate(input).filter((i) => i.level === "error");
+    if (issues.length > 0) {
+      throw new Error(issues[0].message);
+    }
+    if (!input.accountId) {
+      throw new Error(
+        "Instagram job has no connected Professional account. Connect Meta in Accounts first."
+      );
+    }
+
+    const { accessToken, platformAccountId: igUserId } = await getValidMetaAccountToken(
+      input.accountId,
+      "INSTAGRAM"
+    );
+    const stat = fs.statSync(/*turbopackIgnore: true*/ input.filePath);
+    const graphVersion = getEnv().META_GRAPH_API_VERSION;
+
+    let effectiveFileSize = stat.size;
+    const emitProgress = async (
+      stage: "INITIALIZING" | "UPLOADING_VIDEO" | "FINALIZING",
+      bytesUploaded: number,
+      bytesPerSec: number,
+      percent: number
+    ) => {
+      await input.onProgress?.({
+        jobId: input.jobId,
+        stage,
+        bytesUploaded,
+        totalBytes: effectiveFileSize,
+        bytesPerSec,
+        percent: Math.max(0, Math.min(100, Math.round(percent))),
+        updatedAt: new Date().toISOString(),
+      });
+    };
+
+    await emitProgress("INITIALIZING", 0, 0, 2);
+
+    const jobRow = await prisma.publishJob.findUnique({
+      where: { id: input.jobId },
+      select: { videoId: true, remoteContainerId: true },
+    });
+
+    let container = parseSavedContainer(jobRow?.remoteContainerId);
+    let skipUpload = false;
+    let skipPolling = false;
+
+    if (container) {
+      const probe = await probeMetaRuploadProgress({
+        nodeId: container.containerId,
+        accessToken,
+        graphVersion,
+      });
+      if (probe.statusCode === "FINISHED" || probe.statusCode === "PUBLISHED") {
+        // Already uploaded & encoded — skip straight to media_publish without creating a new container
+        skipUpload = true;
+        skipPolling = true;
+      } else {
+        // Instagram rupload containers do not expose exact byte offset on GET status, so reusing an
+        // interrupted container with offset=0 triggers HTTP 400 OffsetInvalidError. Create a fresh container.
+        container = null;
+      }
+    }
+
+    const initialPublicUrls = jobRow?.videoId
+      ? await resolveOptionalInstagramPublicMediaUrls(
+          jobRow.videoId,
+          Boolean(input.thumbnail9x16Path),
+          false
+        )
+      : { videoUrl: null, coverUrl: null };
+    const usePublicPull = Boolean(initialPublicUrls.videoUrl);
+
+    // Prepare Instagram-compliant MP4:
+    // - Tunnel mode: 1080x1920 Full HD sweet spot (yuv420p, bt709, CRF 19, maxrate 6M, closed GOP, AAC 128k 48kHz, +faststart)
+    // - Direct rupload fallback: compact <= 4.2 MB profile to fit rupload's ~30s edge timeout
+    const prepared = skipUpload
+      ? {
+          uploadPath: input.filePath,
+          uploadSizeBytes: stat.size,
+          cleanupPath: null,
+          usedHdDerivative: false,
+        }
+      : usePublicPull && jobRow?.videoId
+        ? await prepareInstagramTunnelHdFile(input.filePath, stat.size, jobRow.videoId)
+        : {
+            ...(await prepareInstagramUploadFile(input.filePath, stat.size, input.durationMs)),
+            usedHdDerivative: false,
+          };
+
+    const publicUrls =
+      usePublicPull && jobRow?.videoId && prepared.usedHdDerivative
+        ? await resolveOptionalInstagramPublicMediaUrls(
+            jobRow.videoId,
+            Boolean(input.thumbnail9x16Path),
+            true
+          )
+        : initialPublicUrls;
+    effectiveFileSize = prepared.uploadSizeBytes;
+
+    try {
+      // Step 1: Create Reels container (async video_url pull if publicMediaBaseUrl is configured, else rupload)
+      if (!container) {
+        const params = buildInstagramContainerParams({
+          caption: input.caption,
+          attributionText: input.attributionText,
+          shareToFeed: input.platformOptions.shareToFeed !== false,
+          thumbOffsetMs:
+            typeof input.platformOptions.thumbOffsetMs === "number"
+              ? input.platformOptions.thumbOffsetMs
+              : 1000,
+          coverUrl: publicUrls.coverUrl,
+          videoUrl: publicUrls.videoUrl,
+        });
+
+        const body = new URLSearchParams({
+          ...params,
+          access_token: accessToken,
+        });
+
+        const createRes = await fetch(
+          `https://graph.facebook.com/${graphVersion}/${igUserId}/media`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            body: body.toString(),
+          }
+        );
+        const createData = (await createRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+          id?: string;
+          uri?: string;
+        };
+
+        if (!createRes.ok || !createData.id) {
+          const classified = classifyMetaGraphError(createRes.status, createData);
+          if (classified.isAuthExpired && input.accountId) {
+            await markMetaAccountReauthRequired(input.accountId);
+          }
+          throwMetaGraphError(createRes.status, createData, "Instagram container creation failed");
+        }
+
+        container = {
+          containerId: createData.id,
+          uploadUrl:
+            createData.uri ||
+            `https://rupload.facebook.com/ig-api-upload/${graphVersion}/${createData.id}`,
+        };
+
+        await prisma.publishJob
+          .update({
+            where: { id: input.jobId },
+            data: { remoteContainerId: JSON.stringify(container) },
+          })
+          .catch(() => null);
+      }
+
+      // Step 2: Upload binary to rupload.facebook.com (skipped when Meta pulls via video_url)
+      if (!skipUpload && !usePublicPull) {
+        await uploadFileToMetaRupload({
+          uploadUrl: container.uploadUrl,
+          filePath: prepared.uploadPath,
+          totalBytes: effectiveFileSize,
+          startOffset: 0,
+          accessToken,
+          onProgress: (bytesUploaded, bytesPerSec) => {
+            const pct = effectiveFileSize > 0 ? 5 + (bytesUploaded / effectiveFileSize) * 80 : 85;
+            return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
+          },
+        });
+      }
+
+      // Step 3: Poll until container status_code === FINISHED
+      await emitProgress("FINALIZING", effectiveFileSize, 0, 90);
+      if (!skipPolling) {
+        await pollInstagramContainerUntilReady({
+          containerId: container.containerId,
+          accessToken,
+          graphVersion,
+        });
+      }
+
+      // Step 4: Publish the finished Reels container
+      await emitProgress("FINALIZING", effectiveFileSize, 0, 96);
+      const publishBody = new URLSearchParams({
+        creation_id: container.containerId,
+        access_token: accessToken,
+      });
+      const publishRes = await fetch(
+        `https://graph.facebook.com/${graphVersion}/${igUserId}/media_publish`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: publishBody.toString(),
+        }
+      );
+      const publishData = (await publishRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+        id?: string;
+      };
+      if (!publishRes.ok || !publishData.id) {
+        const classified = classifyMetaGraphError(publishRes.status, publishData);
+        if (classified.isAuthExpired && input.accountId) {
+          await markMetaAccountReauthRequired(input.accountId);
+        }
+        throwMetaGraphError(publishRes.status, publishData, "Instagram media_publish failed");
+      }
+
+      // Best-effort permalink lookup
+      let remoteUrl: string | undefined;
+      try {
+        const linkUrl = new URL(
+          `https://graph.facebook.com/${graphVersion}/${publishData.id}`
+        );
+        linkUrl.searchParams.set("fields", "permalink");
+        linkUrl.searchParams.set("access_token", accessToken);
+        const linkRes = await fetch(linkUrl.toString());
+        if (linkRes.ok) {
+          const linkData = (await linkRes.json().catch(() => ({}))) as { permalink?: string };
+          if (linkData.permalink) remoteUrl = linkData.permalink;
+        }
+      } catch {
+        // Non-fatal; publish succeeded
+      }
+
+      await emitProgress("FINALIZING", effectiveFileSize, 0, 100);
+
+      return {
+        status: "PUBLISHED",
+        remoteId: publishData.id,
+        remoteContainerId: JSON.stringify(container),
+        remoteUrl,
+        message: `Published Instagram Reel (${publishData.id}).`,
+      };
+    } finally {
+      if (prepared.cleanupPath) {
+        fs.rmSync(/*turbopackIgnore: true*/ prepared.cleanupPath, { force: true });
+      }
+    }
+  },
+};

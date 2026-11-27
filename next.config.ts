@@ -1,9 +1,11 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
-  cacheComponents: true,
-  partialPrefetching: true,
+  output: "standalone",
+  serverExternalPackages: ["better-sqlite3", "@prisma/adapter-better-sqlite3"],
+  outputFileTracingExcludes: {
+    "*": ["./data/**", "./media/**"],
+  },
   turbopack: {
     rules: {
       "*.css": {

@@ -1,0 +1,517 @@
+import fs from "node:fs";
+import { getEnv } from "@/lib/env";
+import { getValidMetaAccountToken, markMetaAccountReauthRequired } from "@/lib/oauth/meta";
+import { prisma } from "@/lib/prisma";
+import { validateForPlatform } from "../publishing/validation";
+import {
+  classifyMetaGraphError,
+  combineCaptionWithAttribution,
+  type MetaGraphErrorPayload,
+  probeMetaRuploadProgress,
+  throwMetaGraphError,
+  uploadFileToMetaRupload,
+} from "./meta-common";
+import type { PlatformAdapter, PublishInput, PublishResult } from "./types";
+
+const TEN_MINUTES_MS = 10 * 60 * 1000;
+const TWENTY_NINE_DAYS_MS = 29 * 24 * 60 * 60 * 1000;
+const ONE_EIGHTY_DAYS_MS = 180 * 24 * 60 * 60 * 1000;
+
+export function buildFacebookReelFinishParams(
+  input: {
+    videoId: string;
+    title?: string | null;
+    caption: string;
+    attributionText?: string | null;
+    scheduledAt: Date;
+  },
+  nowMs = Date.now()
+): {
+  upload_phase: "finish";
+  video_id: string;
+  video_state: "SCHEDULED" | "PUBLISHED";
+  scheduled_publish_time?: number;
+  title?: string;
+  description: string;
+} {
+  const leadMs = input.scheduledAt.getTime() - nowMs;
+  const canNativeSchedule = leadMs >= TEN_MINUTES_MS && leadMs <= TWENTY_NINE_DAYS_MS;
+  const description = combineCaptionWithAttribution(input.caption, input.attributionText, 2200);
+  const cleanTitle = input.title?.trim().slice(0, 255);
+
+  return {
+    upload_phase: "finish",
+    video_id: input.videoId,
+    video_state: canNativeSchedule ? "SCHEDULED" : "PUBLISHED",
+    ...(canNativeSchedule
+      ? { scheduled_publish_time: Math.floor(input.scheduledAt.getTime() / 1000) }
+      : {}),
+    ...(cleanTitle ? { title: cleanTitle } : {}),
+    description,
+  };
+}
+
+export function buildFacebookPageVideoFinishParams(
+  input: {
+    uploadSessionId: string;
+    title?: string | null;
+    caption: string;
+    attributionText?: string | null;
+    scheduledAt: Date;
+  },
+  nowMs = Date.now()
+): {
+  upload_phase: "finish";
+  upload_session_id: string;
+  published: boolean;
+  scheduled_publish_time?: number;
+  title?: string;
+  description: string;
+} {
+  const leadMs = input.scheduledAt.getTime() - nowMs;
+  const canNativeSchedule = leadMs >= TEN_MINUTES_MS && leadMs <= ONE_EIGHTY_DAYS_MS;
+  const description = combineCaptionWithAttribution(input.caption, input.attributionText, 5000);
+  const cleanTitle = input.title?.trim().slice(0, 255);
+
+  return {
+    upload_phase: "finish",
+    upload_session_id: input.uploadSessionId,
+    published: !canNativeSchedule,
+    ...(canNativeSchedule
+      ? { scheduled_publish_time: Math.floor(input.scheduledAt.getTime() / 1000) }
+      : {}),
+    ...(cleanTitle ? { title: cleanTitle } : {}),
+    description,
+  };
+}
+
+type SavedReelSession = {
+  mode: "REELS";
+  videoId: string;
+  uploadUrl: string;
+};
+
+function parseSavedReelSession(raw: string | null | undefined): SavedReelSession | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<SavedReelSession>;
+    if (parsed.mode === "REELS" && parsed.videoId && parsed.uploadUrl) {
+      return { mode: "REELS", videoId: parsed.videoId, uploadUrl: parsed.uploadUrl };
+    }
+  } catch {
+    // ignore non-JSON session strings
+  }
+  return null;
+}
+
+async function publishFacebookReel(opts: {
+  input: PublishInput;
+  pageId: string;
+  accessToken: string;
+  graphVersion: string;
+  fileSize: number;
+  savedContainerId: string | null;
+}): Promise<PublishResult> {
+  const { input, pageId, accessToken, graphVersion, fileSize } = opts;
+  const endpoint = `https://graph.facebook.com/${graphVersion}/${pageId}/video_reels`;
+
+  const emitProgress = async (
+    stage: "INITIALIZING" | "UPLOADING_VIDEO" | "FINALIZING",
+    bytesUploaded: number,
+    bytesPerSec: number,
+    percent: number
+  ) => {
+    await input.onProgress?.({
+      jobId: input.jobId,
+      stage,
+      bytesUploaded,
+      totalBytes: fileSize,
+      bytesPerSec,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  await emitProgress("INITIALIZING", 0, 0, 2);
+
+  let session = parseSavedReelSession(opts.savedContainerId);
+  let startOffset = 0;
+  let uploadComplete = false;
+
+  if (session) {
+    const probe = await probeMetaRuploadProgress({
+      nodeId: session.videoId,
+      accessToken,
+      graphVersion,
+    });
+    startOffset = probe.bytesTransferred;
+    uploadComplete = probe.uploadComplete;
+  }
+
+  if (!session) {
+    const startRes = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        upload_phase: "start",
+        access_token: accessToken,
+      }),
+    });
+    const startData = (await startRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+      video_id?: string;
+      upload_url?: string;
+    };
+    if (!startRes.ok || !startData.video_id || !startData.upload_url) {
+      const classified = classifyMetaGraphError(startRes.status, startData);
+      if (classified.isAuthExpired && input.accountId) {
+        await markMetaAccountReauthRequired(input.accountId);
+      }
+      throwMetaGraphError(startRes.status, startData, "Facebook Reels start phase failed");
+    }
+
+    session = {
+      mode: "REELS",
+      videoId: startData.video_id,
+      uploadUrl: startData.upload_url,
+    };
+
+    await prisma.publishJob
+      .update({
+        where: { id: input.jobId },
+        data: { remoteContainerId: JSON.stringify(session) },
+      })
+      .catch(() => null);
+  }
+
+  if (!uploadComplete) {
+    await uploadFileToMetaRupload({
+      uploadUrl: session.uploadUrl,
+      filePath: input.filePath,
+      totalBytes: fileSize,
+      startOffset,
+      accessToken,
+      onProgress: (bytesUploaded, bytesPerSec) => {
+        const pct = fileSize > 0 ? 5 + (bytesUploaded / fileSize) * 85 : 90;
+        return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
+      },
+    });
+  }
+
+  await emitProgress("FINALIZING", fileSize, 0, 94);
+
+  const finishParams = buildFacebookReelFinishParams({
+    videoId: session.videoId,
+    title: input.title,
+    caption: input.caption,
+    attributionText: input.attributionText,
+    scheduledAt: input.scheduledAt,
+  });
+
+  const finishRes = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...finishParams,
+      access_token: accessToken,
+    }),
+  });
+  const finishData = (await finishRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+    success?: boolean;
+  };
+  if (!finishRes.ok || finishData.error) {
+    const classified = classifyMetaGraphError(finishRes.status, finishData);
+    if (classified.isAuthExpired && input.accountId) {
+      await markMetaAccountReauthRequired(input.accountId);
+    }
+    throwMetaGraphError(finishRes.status, finishData, "Facebook Reels finish phase failed");
+  }
+
+  await emitProgress("FINALIZING", fileSize, 0, 100);
+
+  return {
+    status: finishParams.video_state === "SCHEDULED" ? "PLATFORM_SCHEDULED" : "PUBLISHED",
+    remoteId: session.videoId,
+    remoteContainerId: JSON.stringify(session),
+    remoteUrl: `https://www.facebook.com/reel/${session.videoId}`,
+    message:
+      finishParams.video_state === "SCHEDULED"
+        ? `Scheduled natively as Facebook Reel (${session.videoId}).`
+        : `Published as Facebook Reel (${session.videoId}).`,
+  };
+}
+
+async function publishFacebookPageVideo(opts: {
+  input: PublishInput;
+  pageId: string;
+  accessToken: string;
+  graphVersion: string;
+  fileSize: number;
+}): Promise<PublishResult> {
+  const { input, pageId, accessToken, graphVersion, fileSize } = opts;
+  const endpoint = `https://graph.facebook.com/${graphVersion}/${pageId}/videos`;
+
+  const emitProgress = async (
+    stage: "INITIALIZING" | "UPLOADING_VIDEO" | "FINALIZING",
+    bytesUploaded: number,
+    bytesPerSec: number,
+    percent: number
+  ) => {
+    await input.onProgress?.({
+      jobId: input.jobId,
+      stage,
+      bytesUploaded,
+      totalBytes: fileSize,
+      bytesPerSec,
+      percent: Math.max(0, Math.min(100, Math.round(percent))),
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  await emitProgress("INITIALIZING", 0, 0, 2);
+
+  // Step 1: start chunked video upload session
+  const startForm = new FormData();
+  startForm.set("access_token", accessToken);
+  startForm.set("upload_phase", "start");
+  startForm.set("file_size", String(fileSize));
+
+  const startRes = await fetch(endpoint, { method: "POST", body: startForm });
+  const startData = (await startRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+    upload_session_id?: string;
+    video_id?: string;
+    start_offset?: string | number;
+    end_offset?: string | number;
+  };
+  if (!startRes.ok || !startData.upload_session_id || !startData.video_id) {
+    const classified = classifyMetaGraphError(startRes.status, startData);
+    if (classified.isAuthExpired && input.accountId) {
+      await markMetaAccountReauthRequired(input.accountId);
+    }
+    throwMetaGraphError(startRes.status, startData, "Facebook Page Video start phase failed");
+  }
+
+  const uploadSessionId = startData.upload_session_id;
+  const videoId = startData.video_id;
+  let startOffset = Number(startData.start_offset ?? 0);
+  let endOffset = Number(startData.end_offset ?? fileSize);
+
+  // Step 2: transfer chunks strictly following Meta's [start_offset, end_offset)
+  const fd = fs.openSync(/*turbopackIgnore: true*/ input.filePath, "r");
+  const transferStartedAt = Date.now();
+  let bytesSentThisAttempt = 0;
+
+  try {
+    while (startOffset < endOffset && startOffset < fileSize) {
+      const chunkLen = Math.min(endOffset - startOffset, fileSize - startOffset);
+      const buffer = Buffer.allocUnsafe(chunkLen);
+      const { bytesRead } = await new Promise<{ bytesRead: number }>((resolve, reject) => {
+        fs.read(fd, buffer, 0, chunkLen, startOffset, (err, read) => {
+          if (err) reject(err);
+          else resolve({ bytesRead: read });
+        });
+      });
+
+      const slice = bytesRead === chunkLen ? buffer : buffer.subarray(0, bytesRead);
+      const transferForm = new FormData();
+      transferForm.set("access_token", accessToken);
+      transferForm.set("upload_phase", "transfer");
+      transferForm.set("upload_session_id", uploadSessionId);
+      transferForm.set("start_offset", String(startOffset));
+      transferForm.set(
+        "video_file_chunk",
+        new Blob([slice], { type: "video/mp4" }),
+        "chunk.mp4"
+      );
+
+      const transferRes = await fetch(endpoint, { method: "POST", body: transferForm });
+      const transferData = (await transferRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+        start_offset?: string | number;
+        end_offset?: string | number;
+      };
+      if (!transferRes.ok || transferData.error) {
+        throwMetaGraphError(
+          transferRes.status,
+          transferData,
+          "Facebook Page Video transfer chunk failed"
+        );
+      }
+
+      bytesSentThisAttempt += bytesRead;
+      startOffset = Number(transferData.start_offset ?? startOffset + bytesRead);
+      endOffset = Number(transferData.end_offset ?? startOffset);
+
+      const elapsedSec = Math.max(0.1, (Date.now() - transferStartedAt) / 1000);
+      const speed = bytesSentThisAttempt / elapsedSec;
+      const pct = fileSize > 0 ? 5 + (startOffset / fileSize) * 85 : 90;
+      await emitProgress("UPLOADING_VIDEO", startOffset, speed, pct);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  // Step 3: finish & publish or schedule
+  await emitProgress("FINALIZING", fileSize, 0, 94);
+
+  const finishParams = buildFacebookPageVideoFinishParams({
+    uploadSessionId,
+    title: input.title,
+    caption: input.caption,
+    attributionText: input.attributionText,
+    scheduledAt: input.scheduledAt,
+  });
+
+  const finishForm = new FormData();
+  finishForm.set("access_token", accessToken);
+  finishForm.set("upload_phase", "finish");
+  finishForm.set("upload_session_id", finishParams.upload_session_id);
+  finishForm.set("published", finishParams.published ? "true" : "false");
+  finishForm.set("description", finishParams.description);
+  if (finishParams.title) {
+    finishForm.set("title", finishParams.title);
+  }
+  if (finishParams.scheduled_publish_time != null) {
+    finishForm.set("scheduled_publish_time", String(finishParams.scheduled_publish_time));
+  }
+
+  const finishRes = await fetch(endpoint, { method: "POST", body: finishForm });
+  const finishData = (await finishRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+    success?: boolean;
+  };
+  if (!finishRes.ok || finishData.error) {
+    throwMetaGraphError(finishRes.status, finishData, "Facebook Page Video finish phase failed");
+  }
+
+  await emitProgress("FINALIZING", fileSize, 0, 100);
+
+  return {
+    status: finishParams.published ? "PUBLISHED" : "PLATFORM_SCHEDULED",
+    remoteId: videoId,
+    remoteContainerId: uploadSessionId,
+    remoteUrl: `https://www.facebook.com/${pageId}/videos/${videoId}`,
+    message: finishParams.published
+      ? `Published as Facebook Page Video (${videoId}).`
+      : `Scheduled natively as Facebook Page Video (${videoId}).`,
+  };
+}
+
+export async function syncFacebookScheduledJobs(): Promise<{
+  checked: number;
+  updatedToPublished: number;
+}> {
+  const scheduledJobs = await prisma.publishJob.findMany({
+    where: {
+      platform: "FACEBOOK",
+      status: "PLATFORM_SCHEDULED",
+      remotePostId: { not: null },
+      accountId: { not: null },
+    },
+    select: {
+      id: true,
+      accountId: true,
+      remotePostId: true,
+      scheduledAtUtc: true,
+    },
+  });
+
+  if (scheduledJobs.length === 0) {
+    return { checked: 0, updatedToPublished: 0 };
+  }
+
+  const env = getEnv();
+  let checked = 0;
+  let updatedToPublished = 0;
+
+  for (const job of scheduledJobs) {
+    if (!job.accountId || !job.remotePostId) continue;
+    try {
+      const { accessToken } = await getValidMetaAccountToken(job.accountId, "FACEBOOK");
+      const url = new URL(
+        `https://graph.facebook.com/${env.META_GRAPH_API_VERSION}/${job.remotePostId}`
+      );
+      url.searchParams.set("fields", "published,created_time,status");
+      url.searchParams.set("access_token", accessToken);
+      const res = await fetch(url.toString());
+      if (!res.ok) continue;
+      checked += 1;
+      const data = (await res.json().catch(() => ({}))) as {
+        published?: boolean;
+        created_time?: string;
+        status?: { video_status?: string };
+      };
+      if (data.published === true || data.status?.video_status === "ready") {
+        // Only mark published if published flag is explicitly true or scheduled slot has passed
+        if (data.published === true || job.scheduledAtUtc.getTime() <= Date.now()) {
+          await prisma.publishJob.update({
+            where: { id: job.id },
+            data: { status: "PUBLISHED" },
+          });
+          updatedToPublished += 1;
+        }
+      }
+    } catch {
+      // Ignore individual sync failures
+    }
+  }
+
+  return { checked, updatedToPublished };
+}
+
+export const facebookAdapter: PlatformAdapter = {
+  platform: "FACEBOOK",
+
+  validate(input: PublishInput) {
+    return validateForPlatform({
+      platform: "FACEBOOK",
+      durationMs: input.durationMs,
+      width: input.width,
+      height: input.height,
+      title: input.title,
+      caption: input.caption,
+      attributionText: input.attributionText,
+      scheduledAt: input.scheduledAt,
+      platformOptions: input.platformOptions,
+    });
+  },
+
+  async publishOrSchedule(input: PublishInput): Promise<PublishResult> {
+    const issues = this.validate(input).filter((i) => i.level === "error");
+    if (issues.length > 0) {
+      throw new Error(issues[0].message);
+    }
+    if (!input.accountId) {
+      throw new Error("Facebook job has no connected Page. Connect Meta in Accounts first.");
+    }
+
+    const { accessToken, platformAccountId: pageId } = await getValidMetaAccountToken(
+      input.accountId,
+      "FACEBOOK"
+    );
+    const stat = fs.statSync(/*turbopackIgnore: true*/ input.filePath);
+    const graphVersion = getEnv().META_GRAPH_API_VERSION;
+    const postMode = (input.platformOptions.postMode as string | undefined) ?? "REELS";
+
+    if (postMode === "VIDEO") {
+      return publishFacebookPageVideo({
+        input,
+        pageId,
+        accessToken,
+        graphVersion,
+        fileSize: stat.size,
+      });
+    }
+
+    const jobRow = await prisma.publishJob.findUnique({
+      where: { id: input.jobId },
+      select: { remoteContainerId: true },
+    });
+
+    return publishFacebookReel({
+      input,
+      pageId,
+      accessToken,
+      graphVersion,
+      fileSize: stat.size,
+      savedContainerId: jobRow?.remoteContainerId ?? null,
+    });
+  },
+};

@@ -1,0 +1,191 @@
+"use client";
+
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import {
+  BarChart3,
+  CalendarDays,
+  Clock,
+  Film,
+  History,
+  LayoutDashboard,
+  LogOut,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Send,
+  Settings,
+  Users,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarRail,
+  useSidebar,
+} from "@/components/ui/sidebar";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
+
+const NAV_PRIMARY = [
+  { title: "Overview", href: "/", icon: LayoutDashboard },
+  { title: "Library", href: "/library", icon: Film },
+  { title: "Batch Compose", href: "/compose", icon: Send },
+  { title: "Queue", href: "/queue", icon: Clock },
+  { title: "Calendar", href: "/calendar", icon: CalendarDays },
+  { title: "Analytics", href: "/analytics", icon: BarChart3 },
+  { title: "History", href: "/history", icon: History },
+];
+
+const NAV_SYSTEM = [
+  { title: "Accounts", href: "/accounts", icon: Users },
+  { title: "Settings", href: "/settings", icon: Settings },
+];
+
+export function AppSidebar() {
+  const pathname = usePathname();
+  const router = useRouter();
+  const { state, toggleSidebar } = useSidebar();
+  const isCollapsed = state === "collapsed";
+
+  async function handleLogout() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    router.push("/login");
+    router.refresh();
+  }
+
+  function renderItems(items: typeof NAV_PRIMARY) {
+    return items.map((item) => {
+      const isActive =
+        item.href === "/"
+          ? pathname === "/"
+          : pathname === item.href || pathname.startsWith(`${item.href}/`);
+      return (
+        <SidebarMenuItem key={item.href}>
+          <SidebarMenuButton
+            isActive={isActive}
+            tooltip={item.title}
+            render={<Link href={item.href} />}
+            className="h-9 font-bold group-data-[collapsible=icon]:size-10! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0!"
+          >
+            <item.icon className="size-4 shrink-0" aria-hidden="true" />
+            <span className="group-data-[collapsible=icon]:hidden">{item.title}</span>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+      );
+    });
+  }
+
+  return (
+    <Sidebar collapsible="icon">
+      <SidebarHeader className="h-16 flex-row items-center justify-between gap-2 border-b-2 border-border px-3 py-0 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-2">
+        {isCollapsed ? (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <button
+                  type="button"
+                  onClick={toggleSidebar}
+                  aria-label="Expand sidebar"
+                  className="group/brand relative flex size-9 shrink-0 cursor-e-resize items-center justify-center rounded-base border-2 border-border bg-main text-main-foreground font-heading text-sm font-bold shadow-[2px_2px_0px_0px_var(--border)] transition-colors hover:bg-secondary-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+              }
+            >
+              <span className="transition-opacity duration-150 group-hover/brand:opacity-0 group-focus-visible/brand:opacity-0">
+                HP
+              </span>
+              <PanelLeftOpen
+                className="absolute size-4 opacity-0 transition-opacity duration-150 group-hover/brand:opacity-100 group-focus-visible/brand:opacity-100"
+                aria-hidden="true"
+              />
+            </TooltipTrigger>
+            <TooltipContent side="right" align="center">
+              Expand sidebar (Ctrl+B)
+            </TooltipContent>
+          </Tooltip>
+        ) : (
+          <>
+            <Link href="/" className="flex min-w-0 items-center gap-2.5">
+              <div className="flex size-9 shrink-0 items-center justify-center rounded-base border-2 border-border bg-main text-main-foreground font-heading text-sm font-bold shadow-[2px_2px_0px_0px_var(--border)]">
+                HP
+              </div>
+              <div className="flex min-w-0 flex-col leading-tight">
+                <span className="truncate font-heading text-sm font-bold tracking-tight text-foreground">
+                  Hubz Publisher
+                </span>
+                <span className="truncate text-xs text-muted-foreground">
+                  Local social studio
+                </span>
+              </div>
+            </Link>
+
+            <Button
+              type="button"
+              variant="noShadow"
+              size="icon"
+              onClick={toggleSidebar}
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar (Ctrl+B)"
+              className="hidden size-8 shrink-0 cursor-pointer bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground md:inline-flex"
+            >
+              <PanelLeftClose className="size-4" aria-hidden="true" />
+            </Button>
+          </>
+        )}
+      </SidebarHeader>
+
+      <SidebarContent className="py-2 group-data-[collapsible=icon]:py-2">
+        <SidebarGroup className="px-2.5 py-2 group-data-[collapsible=icon]:px-2 group-data-[collapsible=icon]:py-2.5">
+          <SidebarGroupLabel className="text-xs font-heading font-bold text-foreground group-data-[collapsible=icon]:hidden">
+            Publishing
+          </SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu className="gap-1.5 group-data-[collapsible=icon]:items-center">
+              {renderItems(NAV_PRIMARY)}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+
+        <SidebarGroup className="px-2.5 py-2 group-data-[collapsible=icon]:px-2 group-data-[collapsible=icon]:py-2.5">
+          <SidebarGroupLabel className="text-xs font-heading font-bold text-foreground group-data-[collapsible=icon]:hidden">
+            Workspace
+          </SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu className="gap-1.5 group-data-[collapsible=icon]:items-center">
+              {renderItems(NAV_SYSTEM)}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+
+      <SidebarFooter className="border-t-2 border-border p-2.5 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:p-2.5">
+        <Button
+          type="button"
+          variant="neutral"
+          size="sm"
+          onClick={handleLogout}
+          aria-label="Sign out"
+          title="Sign out"
+          className="w-full justify-start cursor-pointer group-data-[collapsible=icon]:size-10 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:px-0"
+        >
+          <LogOut className="size-4 shrink-0" aria-hidden="true" />
+          <span className="group-data-[collapsible=icon]:hidden whitespace-nowrap">
+            Sign out
+          </span>
+        </Button>
+      </SidebarFooter>
+
+      <SidebarRail />
+    </Sidebar>
+  );
+}

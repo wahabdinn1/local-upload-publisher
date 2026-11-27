@@ -1,0 +1,142 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model Video {
+  id                String       @id @default(cuid())
+  sourceProjectSlug String?      @unique
+  originalName      String
+  storedName        String       @unique
+  storagePath       String
+  thumbnail16x9Path String?
+  thumbnail9x16Path String?
+  subtitlePath      String?
+  mimeType          String
+  sizeBytes         Int
+  durationMs        Int?
+  width             Int?
+  height            Int?
+  fps               Float?
+  videoCodec        String?
+  audioCodec        String?
+  checksumSha256    String       @unique
+  importedKitJson   String?
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+  jobs              PublishJob[]
+
+  @@index([createdAt])
+}
+
+model ConnectedAccount {
+  id                     String       @id @default(cuid())
+  platform               String
+  platformAccountId      String
+  linkedPageId           String?
+  displayName            String
+  tokenCiphertext        String
+  refreshTokenCiphertext String?
+  expiresAt              DateTime?
+  scopes                 String
+  capabilitiesJson       String?
+  status                 String       @default("CONNECTED")
+  createdAt              DateTime     @default(now())
+  updatedAt              DateTime     @updatedAt
+  jobs                   PublishJob[]
+
+  @@unique([platform, platformAccountId])
+  @@index([platform, status])
+}
+
+model PublishJob {
+  id                  String            @id @default(cuid())
+  batchId             String?
+  videoId             String
+  video               Video             @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  derivativePath      String?
+  accountId           String?
+  account             ConnectedAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
+  platform            String
+  title               String?
+  caption             String
+  hashtags            String?
+  attributionText     String?
+  pinnedComment       String?
+  privacy             String            @default("PUBLIC")
+  platformOptionsJson String            @default("{}")
+  scheduledAtUtc      DateTime
+  timezone            String            @default("Asia/Jakarta")
+  status              String            @default("SCHEDULED")
+  remoteContainerId   String?
+  remotePostId        String?
+  publishedUrl        String?
+  attemptCount        Int               @default(0)
+  nextRetryAt         DateTime?
+  lockedAt            DateTime?
+  lockedUntil         DateTime?
+  lastErrorCode       String?
+  lastErrorMessage    String?
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  attempts            PublishAttempt[]
+  metricSnapshots     PostMetricSnapshot[]
+
+  @@index([status, scheduledAtUtc])
+  @@index([accountId, scheduledAtUtc])
+  @@index([batchId])
+  @@index([platform, status])
+}
+
+model PostMetricSnapshot {
+  id        String     @id @default(cuid())
+  jobId     String
+  job       PublishJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  dateKey   String
+  views     Int        @default(0)
+  likes     Int        @default(0)
+  comments  Int        @default(0)
+  shares    Int        @default(0)
+  saves     Int        @default(0)
+  reach     Int        @default(0)
+  syncedAt  DateTime   @default(now())
+
+  @@unique([jobId, dateKey])
+  @@index([dateKey])
+  @@index([jobId, dateKey])
+}
+
+model PublishAttempt {
+  id                String     @id @default(cuid())
+  jobId             String
+  job               PublishJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  stage             String
+  status            String
+  durationMs        Int?
+  requestId         String?
+  sanitizedResponse String?
+  errorCode         String?
+  errorMessage      String?
+  createdAt         DateTime   @default(now())
+
+  @@index([jobId, createdAt])
+}
+
+model AppSetting {
+  key       String   @id
+  value     String
+  updatedAt DateTime @updatedAt
+}
+
+model WorkerHeartbeat {
+  id             String   @id
+  status         String
+  currentJobId   String?
+  processedCount Int      @default(0)
+  lastSeenAt     DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
