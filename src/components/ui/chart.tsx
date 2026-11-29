@@ -58,7 +58,7 @@ function ChartContainer({
   }
 }) {
   const uniqueId = React.useId()
-  const chartId = `chart-${id ?? uniqueId.replace(/:/g, "")}`
+  const chartId = `chart-${(id ?? uniqueId).replace(/[^a-zA-Z0-9_-]/g, "")}`
 
   return (
     <ChartContext.Provider value={{ config }}>
@@ -98,7 +98,7 @@ const ChartStyle = ({ id, config }: { id: string; config: ChartConfig }) => {
         __html: Object.entries(THEMES)
           .map(
             ([theme, prefix]) => `
-${prefix} [data-chart=${id}] {
+${prefix} [data-chart="${id}"] {
 ${colorConfig
   .map(([key, itemConfig]) => {
     const color =
@@ -204,7 +204,9 @@ function ChartTooltipContent({
           .map((item, index) => {
             const key = `${nameKey ?? item.name ?? item.dataKey ?? "value"}`
             const itemConfig = getPayloadConfigFromPayload(config, item, key)
-            const indicatorColor = color ?? item.payload?.fill ?? item.color
+            const configColor =
+              itemConfig?.color ?? (itemConfig?.theme ? `var(--color-${key})` : undefined)
+            const indicatorColor = color ?? configColor ?? item.payload?.fill ?? item.color
 
             return (
               <div
@@ -306,6 +308,8 @@ function ChartLegendContent({
         .map((item, index) => {
           const key = `${nameKey ?? item.dataKey ?? "value"}`
           const itemConfig = getPayloadConfigFromPayload(config, item, key)
+          const configColor =
+            itemConfig?.color ?? (itemConfig?.theme ? `var(--color-${key})` : undefined)
 
           return (
             <div
@@ -320,7 +324,7 @@ function ChartLegendContent({
                 <div
                   className="h-3 w-3 shrink-0 rounded-[2px] border-2 border-border"
                   style={{
-                    backgroundColor: item.color,
+                    backgroundColor: configColor ?? item.color,
                   }}
                 />
               )}

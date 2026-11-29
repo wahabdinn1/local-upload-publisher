@@ -13,6 +13,19 @@ export function extractTryCloudflareUrl(text: string): string | null {
   return match ? match[0] : null;
 }
 
+export function isCloudflaredRateLimited(text: string): boolean {
+  return /\bstatus\s*429\b|\b429\s+too\s+many\s+requests\b/i.test(text);
+}
+
+export function computeTunnelRetryDelayMs(opts: {
+  rateLimited: boolean;
+  consecutiveRateLimits: number;
+}): number {
+  if (!opts.rateLimited) return 15_000;
+  const minutes = Math.min(15, Math.max(1, opts.consecutiveRateLimits) * 5);
+  return minutes * 60 * 1000;
+}
+
 export async function probePublicTunnelHealth(
   baseUrl: string,
   opts?: { timeoutMs?: number; fetchImpl?: typeof fetch }
@@ -244,7 +257,8 @@ export class ManagedMediaTunnel {
   private activeUrl = "";
   private starting = false;
   private desiredEnabled = false;
-  private lastFailedAt = 0;
+  private nextRetryAt = 0;
+  private consecutiveRateLimits = 0;
   private lastHealthCheckAt = 0;
   private consecutiveHealthFailures = 0;
 
@@ -310,7 +324,7 @@ export class ManagedMediaTunnel {
               this.killChild();
               this.activeUrl = "";
               this.consecutiveHealthFailures = 0;
-              this.lastFailedAt = 0;
+              this.nextRetryAt = 0;
               await persistTunnelState("STARTING", "");
             }
           }
@@ -319,7 +333,7 @@ export class ManagedMediaTunnel {
       if (this.child) return;
     }
     if (this.starting) return;
-    if (Date.now() - this.lastFailedAt < 15_000) return;
+    if (Date.now() < this.nextRetryAt) return;
 
     this.starting = true;
     await persistTunnelState("STARTING", "");
@@ -348,15 +362,21 @@ export class ManagedMediaTunnel {
 
       this.child = proc;
       this.starting = false;
+      let sawRateLimit = false;
 
       const onOutput = (chunk: Buffer) => {
         if (this.child !== proc) return;
         const text = chunk.toString("utf8");
+        if (isCloudflaredRateLimited(text)) {
+          sawRateLimit = true;
+        }
         const foundUrl = extractTryCloudflareUrl(text);
         if (foundUrl && foundUrl !== this.activeUrl) {
           this.activeUrl = foundUrl;
           this.lastHealthCheckAt = Date.now();
           this.consecutiveHealthFailures = 0;
+          this.consecutiveRateLimits = 0;
+          this.nextRetryAt = 0;
           console.log(`[worker] Cloudflare quick tunnel online: ${foundUrl}`);
           void persistTunnelState("ONLINE", foundUrl);
         }
@@ -370,7 +390,9 @@ export class ManagedMediaTunnel {
         console.error("[worker] cloudflared process error:", err.message);
         this.child = null;
         this.activeUrl = "";
-        this.lastFailedAt = Date.now();
+        this.nextRetryAt =
+          Date.now() +
+          computeTunnelRetryDelayMs({ rateLimited: false, consecutiveRateLimits: 0 });
         void persistTunnelState(`ERROR: ${err.message.slice(0, 120)}`, "");
       });
 
@@ -379,16 +401,37 @@ export class ManagedMediaTunnel {
         this.child = null;
         this.activeUrl = "";
         if (this.desiredEnabled) {
-          this.lastFailedAt = Date.now();
-          console.warn(`[worker] cloudflared exited (code=${code}); will retry shortly.`);
-          void persistTunnelState("STARTING", "");
+          if (sawRateLimit) {
+            this.consecutiveRateLimits += 1;
+            const delayMs = computeTunnelRetryDelayMs({
+              rateLimited: true,
+              consecutiveRateLimits: this.consecutiveRateLimits,
+            });
+            const delayMin = Math.round(delayMs / 60_000);
+            this.nextRetryAt = Date.now() + delayMs;
+            console.warn(
+              `[worker] Cloudflare quick tunnel rate limited (429); backing off ${delayMin}m.`
+            );
+            void persistTunnelState(
+              `ERROR: Cloudflare quick tunnel rate limited (429) — retrying in ${delayMin}m`,
+              ""
+            );
+          } else {
+            this.nextRetryAt =
+              Date.now() +
+              computeTunnelRetryDelayMs({ rateLimited: false, consecutiveRateLimits: 0 });
+            console.warn(`[worker] cloudflared exited (code=${code}); will retry shortly.`);
+            void persistTunnelState("STARTING", "");
+          }
         } else {
           void persistTunnelState("OFF", "");
         }
       });
     } catch (err) {
       this.starting = false;
-      this.lastFailedAt = Date.now();
+      this.nextRetryAt =
+        Date.now() +
+        computeTunnelRetryDelayMs({ rateLimited: false, consecutiveRateLimits: 0 });
       const msg = err instanceof Error ? err.message : "Failed to start cloudflared";
       console.error("[worker] Failed to launch cloudflared:", msg);
       await persistTunnelState(`ERROR: ${msg.slice(0, 120)}`, "");

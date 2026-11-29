@@ -573,39 +573,75 @@ export function VideoAnalyticsDetailClient({
                     tickFormatter={(v) => formatCompactNumber(Number(v ?? 0))}
                   />
                   <ChartTooltip
-                    cursor={false}
+                    cursor={{ stroke: "var(--border)", strokeWidth: 1.5, strokeDasharray: "4 4" }}
                     content={<ChartTooltipContent indicator="dot" />}
                   />
                   <Area
                     dataKey="TIKTOK"
-                    type="natural"
+                    type="linear"
                     fill="var(--color-TIKTOK)"
-                    stroke="var(--color-TIKTOK)"
-                    activeDot={{ fill: "var(--chart-active-dot)" }}
+                    stroke="var(--border)"
+                    strokeWidth={2}
+                    isAnimationActive={true}
+                    animationDuration={280}
+                    animationEasing="ease-out"
+                    activeDot={{
+                      fill: "var(--chart-active-dot)",
+                      stroke: "var(--border)",
+                      strokeWidth: 2,
+                      r: 4,
+                    }}
                     stackId="a"
                   />
                   <Area
                     dataKey="INSTAGRAM"
-                    type="natural"
+                    type="linear"
                     fill="var(--color-INSTAGRAM)"
-                    stroke="var(--color-INSTAGRAM)"
-                    activeDot={{ fill: "var(--chart-active-dot)" }}
+                    stroke="var(--border)"
+                    strokeWidth={2}
+                    isAnimationActive={true}
+                    animationDuration={280}
+                    animationEasing="ease-out"
+                    activeDot={{
+                      fill: "var(--chart-active-dot)",
+                      stroke: "var(--border)",
+                      strokeWidth: 2,
+                      r: 4,
+                    }}
                     stackId="a"
                   />
                   <Area
                     dataKey="FACEBOOK"
-                    type="natural"
+                    type="linear"
                     fill="var(--color-FACEBOOK)"
-                    stroke="var(--color-FACEBOOK)"
-                    activeDot={{ fill: "var(--chart-active-dot)" }}
+                    stroke="var(--border)"
+                    strokeWidth={2}
+                    isAnimationActive={true}
+                    animationDuration={280}
+                    animationEasing="ease-out"
+                    activeDot={{
+                      fill: "var(--chart-active-dot)",
+                      stroke: "var(--border)",
+                      strokeWidth: 2,
+                      r: 4,
+                    }}
                     stackId="a"
                   />
                   <Area
                     dataKey="YOUTUBE"
-                    type="natural"
+                    type="linear"
                     fill="var(--color-YOUTUBE)"
-                    stroke="var(--color-YOUTUBE)"
-                    activeDot={{ fill: "var(--chart-active-dot)" }}
+                    stroke="var(--border)"
+                    strokeWidth={2}
+                    isAnimationActive={true}
+                    animationDuration={280}
+                    animationEasing="ease-out"
+                    activeDot={{
+                      fill: "var(--chart-active-dot)",
+                      stroke: "var(--border)",
+                      strokeWidth: 2,
+                      r: 4,
+                    }}
                     stackId="a"
                   />
                   <ChartLegend content={<ChartLegendContent />} />

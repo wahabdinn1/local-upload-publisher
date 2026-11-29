@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  computeTunnelRetryDelayMs,
   createSignedMediaHttpServer,
   extractTryCloudflareUrl,
+  isCloudflaredRateLimited,
   parseByteRangeHeader,
   probePublicTunnelHealth,
 } from "./tunnel";
@@ -19,6 +21,32 @@ test("extractTryCloudflareUrl extracts quick tunnel HTTPS URL from cloudflared s
     "https://quiet-river-4821.trycloudflare.com"
   );
   assert.equal(extractTryCloudflareUrl("no tunnel url here"), null);
+});
+
+test("isCloudflaredRateLimited detects 429 errors and computeTunnelRetryDelayMs backs off 5m..15m", () => {
+  assert.equal(
+    isCloudflaredRateLimited("quick tunnel provisioning failed with status 429"),
+    true
+  );
+  assert.equal(isCloudflaredRateLimited("HTTP 429 Too Many Requests"), true);
+  assert.equal(isCloudflaredRateLimited("connection refused"), false);
+
+  assert.equal(
+    computeTunnelRetryDelayMs({ rateLimited: false, consecutiveRateLimits: 0 }),
+    15_000
+  );
+  assert.equal(
+    computeTunnelRetryDelayMs({ rateLimited: true, consecutiveRateLimits: 1 }),
+    5 * 60 * 1000
+  );
+  assert.equal(
+    computeTunnelRetryDelayMs({ rateLimited: true, consecutiveRateLimits: 2 }),
+    10 * 60 * 1000
+  );
+  assert.equal(
+    computeTunnelRetryDelayMs({ rateLimited: true, consecutiveRateLimits: 5 }),
+    15 * 60 * 1000
+  );
 });
 
 test("parseByteRangeHeader handles standard, open-ended, and invalid byte ranges", () => {

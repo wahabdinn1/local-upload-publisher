@@ -2,7 +2,7 @@
 :root {
   color-scheme: light;
   --background: hsl(54, 92%, 88%);
-  --secondary-background: oklch(100% 0 0);
+  --secondary-background: oklch(99.5% 0.006 85);
   --foreground: oklch(14% 0.014 85);
   --main: hsl(49, 100%, 49%);
   --main-foreground: oklch(14% 0.014 85);
