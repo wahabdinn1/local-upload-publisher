@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronRight,
   GripVertical,
+  Search,
   Send,
 } from "lucide-react";
 import { PlatformBadge } from "@/components/platform-badge";
@@ -62,6 +63,7 @@ type AccountOption = {
   id: string;
   platform: string;
   displayName: string;
+  scopes?: string;
 };
 
 type VideoDraft = {
@@ -70,6 +72,8 @@ type VideoDraft = {
   youtubeCaption: string;
   facebookCaption: string;
   instagramCaption: string;
+  tiktokCaption: string;
+  tiktokPublishMode: "DIRECT_POST" | "INBOX_DRAFT";
   youtubeTags: string;
   attributionText: string;
   pinnedComment: string;
@@ -86,7 +90,10 @@ function defaultStartWib(): string {
   return `${base}T18:30`;
 }
 
-function buildInitialDraft(video: ComposerVideo): VideoDraft {
+function buildInitialDraft(
+  video: ComposerVideo,
+  defaultTikTokMode: "DIRECT_POST" | "INBOX_DRAFT"
+): VideoDraft {
   const over90s = video.durationMs != null && video.durationMs > 90_000;
   const defaultTitle =
     video.kit?.titleVariants[0] ||
@@ -109,6 +116,13 @@ function buildInitialDraft(video: ComposerVideo): VideoDraft {
       video.kit?.socialCaption ||
       video.kit?.youtubeCaption ||
       "Short video caption",
+    tiktokCaption:
+      video.kit?.tiktokCaption ||
+      video.kit?.socialCaption ||
+      video.kit?.instagramCaption ||
+      video.kit?.youtubeCaption ||
+      "Short video caption",
+    tiktokPublishMode: defaultTikTokMode,
     youtubeTags: video.kit?.youtubeTags.join(", ") || "",
     attributionText: video.kit?.attributionText || "",
     pinnedComment: video.kit?.pinnedComment || "",
@@ -128,6 +142,26 @@ const PLATFORM_SHORT_LABEL: Record<string, string> = {
 };
 
 const ALL_PLATFORMS: Platform[] = ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"];
+type SectionId = "ready" | "channels" | "cadence";
+
+// Grid-rows height animation; content stays mounted so opening never remounts inputs.
+function Section({
+  open,
+  children,
+}: {
+  open: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      className={`grid transition-[grid-template-rows] duration-200 ease-out ${
+        open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
+      }`}
+    >
+      <div className="min-h-0 overflow-hidden">{children}</div>
+    </div>
+  );
+}
 
 const INTERVAL_LABELS: Record<string, string> = {
   "0": "Same time",
@@ -147,6 +181,11 @@ const FB_MODE_LABELS: Record<"REELS" | "VIDEO", string> = {
   VIDEO: "Page Video Fallback (> 90s supported)",
 };
 
+const TT_MODE_LABELS: Record<"DIRECT_POST" | "INBOX_DRAFT", string> = {
+  DIRECT_POST: "Direct Post (video.publish — posts with caption)",
+  INBOX_DRAFT: "Inbox Drafts (video.upload — finish in TikTok app)",
+};
+
 export function BatchComposerClient({
   videos,
   accounts,
@@ -159,7 +198,18 @@ export function BatchComposerClient({
   defaultYoutubeCategoryId?: string;
 }) {
   const router = useRouter();
+  // Picker starts open; channels and cadence start collapsed so the rail stays compact.
+  // Deterministic defaults avoid a hydration flash from viewport-dependent state.
+  const [openSections, setOpenSections] = useState<Record<SectionId, boolean>>({
+    ready: true,
+    channels: false,
+    cadence: false,
+  });
+  const toggleSection = (id: SectionId) =>
+    setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
   const [completedExpanded, setCompletedExpanded] = useState(false);
+  const [videoSearch, setVideoSearch] = useState("");
+  const [activeTabByVideo, setActiveTabByVideo] = useState<Record<string, string>>({});
   const [videoOrder, setVideoOrder] = useState<string[]>(() => {
     const validPre = initialSelectedIds.filter((id) => videos.some((v) => v.id === id));
     const rest = videos.map((v) => v.id).filter((id) => !validPre.includes(id));
@@ -193,10 +243,16 @@ export function BatchComposerClient({
   const [intervalMinutes, setIntervalMinutes] = useState<number>(1440);
   const [submitting, setSubmitting] = useState(false);
 
+  const defaultTikTokMode: "DIRECT_POST" | "INBOX_DRAFT" = accounts.some(
+    (a) => a.platform === "TIKTOK" && (a.scopes ?? "").includes("video.publish")
+  )
+    ? "DIRECT_POST"
+    : "INBOX_DRAFT";
+
   const [drafts, setDrafts] = useState<Record<string, VideoDraft>>(() => {
     const map: Record<string, VideoDraft> = {};
     for (const v of videos) {
-      map[v.id] = buildInitialDraft(v);
+      map[v.id] = buildInitialDraft(v, defaultTikTokMode);
     }
     return map;
   });
@@ -217,6 +273,31 @@ export function BatchComposerClient({
     () => readyEntries.filter((entry) => selectedVideoIds.includes(entry.video.id)),
     [readyEntries, selectedVideoIds]
   );
+
+  const filteredReadyEntries = useMemo(() => {
+    const q = videoSearch.trim().toLowerCase();
+    if (!q) return readyEntries;
+    return readyEntries.filter(({ video }) => {
+      const slug = (video.sourceProjectSlug ?? "").toLowerCase();
+      const name = video.originalName.toLowerCase();
+      const title = (video.kit?.titleVariants[0] ?? video.kit?.projectTitle ?? "").toLowerCase();
+      return slug.includes(q) || name.includes(q) || title.includes(q);
+    });
+  }, [readyEntries, videoSearch]);
+
+  function selectAllReady() {
+    const ids = filteredReadyEntries.map((r) => r.video.id);
+    setSelectedVideoIds((prev) => Array.from(new Set([...prev, ...ids])));
+  }
+
+  function clearAllReady() {
+    const idSet = new Set(filteredReadyEntries.map((r) => r.video.id));
+    setSelectedVideoIds((prev) => prev.filter((id) => !idSet.has(id)));
+  }
+
+  function selectOnlyPlatform(p: Platform) {
+    setSelectedPlatforms([p]);
+  }
 
   function moveVideo(id: string, direction: -1 | 1) {
     setVideoOrder((prev) => {
@@ -333,7 +414,7 @@ export function BatchComposerClient({
                     thumbOffsetMs: 1000,
                     autoPostComment: shouldAutoComment,
                   }
-                : { mode: "ASSISTED" };
+                : { mode: account ? d.tiktokPublishMode : "ASSISTED" };
 
         jobsPayload.push({
           videoId: video.id,
@@ -393,9 +474,9 @@ export function BatchComposerClient({
   }
 
   return (
-    <div className="space-y-7">
+    <div className="space-y-7 pb-24 xl:pb-0">
       {/* Header */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div className="space-y-1">
           <h1 className="text-3xl font-bold tracking-tight text-foreground md:text-4xl">
             Batch compose
@@ -428,22 +509,88 @@ export function BatchComposerClient({
         <aside className="neo-card min-w-0 divide-y-2 divide-border xl:sticky xl:top-20 xl:max-h-[calc(100dvh-6rem)] xl:overflow-y-auto">
           {/* 1. Video Picker (Channel-Aware 2-Group Layout) */}
           <div className="p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-sm font-bold text-foreground">Ready to upload</h2>
+            <button
+              type="button"
+              onClick={() => toggleSection("ready")}
+              aria-expanded={openSections.ready}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {openSections.ready ? (
+                  <ChevronDown className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="size-3.5" aria-hidden="true" />
+                )}
+                <h2 className="text-sm font-bold text-foreground">Ready to upload</h2>
+              </span>
               <span className="tabular-num rounded-base border-2 border-border bg-main px-2 py-0.5 font-mono text-xs font-bold text-main-foreground">
                 {activeEntries.length} / {readyEntries.length}
               </span>
-            </div>
+            </button>
 
-            {readyEntries.length === 0 ? (
+            <Section open={openSections.ready}>
+              {readyEntries.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="neutral"
+                    onClick={selectAllReady}
+                    disabled={filteredReadyEntries.every((r) =>
+                      selectedVideoIds.includes(r.video.id)
+                    )}
+                    className="h-8 flex-1 cursor-pointer text-[11px] font-bold max-sm:h-9"
+                  >
+                    Select all
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="neutral"
+                    onClick={clearAllReady}
+                    disabled={
+                      !filteredReadyEntries.some((r) => selectedVideoIds.includes(r.video.id))
+                    }
+                    className="h-8 flex-1 cursor-pointer text-[11px] font-bold max-sm:h-9"
+                  >
+                    Clear
+                  </Button>
+                </div>
+
+                {readyEntries.length > 5 && (
+                  <div className="relative">
+                    <Search
+                      className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    <Input
+                      type="search"
+                      value={videoSearch}
+                      onChange={(e) => setVideoSearch(e.target.value)}
+                      placeholder="Filter videos…"
+                      aria-label="Filter ready videos"
+                      className="h-8 pl-8 text-xs"
+                    />
+                  </div>
+                )}
+              </div>
+              )}
+
+              {readyEntries.length === 0 ? (
               <p className="rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
                 All videos are already published on the selected channels. Select another target
                 channel below or import new projects in Library.
               </p>
+            ) : filteredReadyEntries.length === 0 ? (
+              <p className="rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
+                No videos match &ldquo;{videoSearch.trim()}&rdquo;.
+              </p>
             ) : (
-              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
-                {readyEntries.map((entry, idx) => {
+              <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                {filteredReadyEntries.map((entry) => {
                   const v = entry.video;
+                  const readyIdx = readyEntries.findIndex((r) => r.video.id === v.id);
                   const checked = selectedVideoIds.includes(v.id);
                   const isDragging = draggedVideoId === v.id;
                   return (
@@ -489,7 +636,7 @@ export function BatchComposerClient({
                             {formatDurationMs(v.durationMs)}
                           </span>
                           {v.publishedPlatforms.length > 0 && (
-                            <span className="pill-success rounded-base px-1.5 py-0 text-[10px] font-bold">
+                            <span className="pill-success rounded-base px-1.5 py-0.5 text-[11px] font-bold">
                               Done:{" "}
                               {v.publishedPlatforms
                                 .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
@@ -502,18 +649,18 @@ export function BatchComposerClient({
                         <button
                           type="button"
                           onClick={() => moveVideo(v.id, -1)}
-                          disabled={idx === 0}
+                          disabled={readyIdx <= 0}
                           aria-label={`Move ${v.sourceProjectSlug ?? v.originalName} up`}
-                          className="flex size-7 items-center justify-center rounded-base border border-border bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-35 cursor-pointer"
+                          className="flex size-7 items-center justify-center rounded-base border border-border bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-35 cursor-pointer max-sm:size-9"
                         >
                           <ArrowUp className="size-3.5" aria-hidden="true" />
                         </button>
                         <button
                           type="button"
                           onClick={() => moveVideo(v.id, 1)}
-                          disabled={idx === readyEntries.length - 1}
+                          disabled={readyIdx === -1 || readyIdx === readyEntries.length - 1}
                           aria-label={`Move ${v.sourceProjectSlug ?? v.originalName} down`}
-                          className="flex size-7 items-center justify-center rounded-base border border-border bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-35 cursor-pointer"
+                          className="flex size-7 items-center justify-center rounded-base border border-border bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-35 cursor-pointer max-sm:size-9"
                         >
                           <ArrowDown className="size-3.5" aria-hidden="true" />
                         </button>
@@ -522,10 +669,10 @@ export function BatchComposerClient({
                   );
                 })}
               </div>
-            )}
+              )}
 
-            {/* Group 2: Completed on selected channels (read-only visibility) */}
-            {completedEntries.length > 0 && (
+              {/* Group 2: Completed on selected channels (read-only visibility) */}
+              {completedEntries.length > 0 && (
               <div className="pt-1">
                 <button
                   type="button"
@@ -554,7 +701,7 @@ export function BatchComposerClient({
                         <span className="truncate font-medium text-muted-foreground">
                           {video.sourceProjectSlug ?? video.originalName}
                         </span>
-                        <span className="pill-success shrink-0 rounded-base px-1.5 py-0 font-sans text-[10px] font-bold">
+                        <span className="pill-success shrink-0 rounded-base px-1.5 py-0.5 font-sans text-[11px] font-bold">
                           {video.publishedPlatforms
                             .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
                             .join(", ")}
@@ -564,15 +711,60 @@ export function BatchComposerClient({
                   </ul>
                 )}
               </div>
-            )}
+              )}
+            </Section>
           </div>
 
           {/* 2. Target Channels */}
           <div className="p-3.5 space-y-2.5">
-            <h2 className="text-sm font-bold text-foreground">Target channels</h2>
-            <div className="space-y-1.5">
+            <button
+              type="button"
+              onClick={() => toggleSection("channels")}
+              aria-expanded={openSections.channels}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                {openSections.channels ? (
+                  <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <h2 className="text-sm font-bold text-foreground">Target channels</h2>
+                <span className="truncate text-xs text-muted-foreground">
+                  {selectedPlatforms.length > 0
+                    ? selectedPlatforms.map((p) => PLATFORM_SHORT_LABEL[p] ?? p).join(", ")
+                    : "none"}
+                </span>
+              </span>
+              <span className="tabular-num shrink-0 rounded-base border-2 border-border bg-main px-2 py-0.5 font-mono text-xs font-bold text-main-foreground">
+                {selectedPlatforms.length}
+              </span>
+            </button>
+
+            <Section open={openSections.channels}>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-end gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPlatforms([...ALL_PLATFORMS])}
+                    disabled={selectedPlatforms.length === ALL_PLATFORMS.length}
+                    className="inline-flex min-h-8 items-center cursor-pointer rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-40"
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPlatforms([])}
+                    disabled={selectedPlatforms.length === 0}
+                    className="inline-flex min-h-8 items-center cursor-pointer rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-40"
+                  >
+                    Clear
+                  </button>
+                </div>
+                <div className="space-y-1.5">
               {ALL_PLATFORMS.map((p) => {
                 const checked = selectedPlatforms.includes(p);
+                const isOnlyPlatform = checked && selectedPlatforms.length === 1;
                 const platformAccounts = accounts.filter((a) => a.platform === p);
                 const activeAccount =
                   platformAccounts.find((a) => a.id === selectedAccountByPlatform[p]) ??
@@ -583,24 +775,36 @@ export function BatchComposerClient({
 
                 return (
                   <div key={p} className="space-y-1">
-                    <label className="row-interactive flex cursor-pointer items-center justify-between gap-2 rounded-base border-2 border-border bg-background px-2.5 py-1.5">
-                      <div className="flex items-center gap-2.5">
-                        <Checkbox
-                          checked={checked}
-                          onCheckedChange={() => togglePlatform(p)}
-                        />
-                        <PlatformBadge platform={p} />
+                    <div className="row-interactive rounded-base border-2 border-border bg-background px-2.5 py-2 space-y-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={() => togglePlatform(p)}
+                          />
+                          <PlatformBadge platform={p} />
+                        </label>
+                        {!isOnlyPlatform && (
+                          <button
+                            type="button"
+                            onClick={() => selectOnlyPlatform(p)}
+                            className="inline-flex min-h-8 min-w-8 cursor-pointer items-center justify-center rounded-base border border-border bg-secondary-background px-1.5 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground"
+                            title={`Target only ${p}`}
+                          >
+                            Only
+                          </button>
+                        )}
                       </div>
-                      <span className="truncate text-xs font-medium text-muted-foreground">
-                        {p === "TIKTOK"
-                          ? "Assisted"
-                          : activeAccount
-                            ? platformAccounts.length > 1
-                              ? `${platformAccounts.length} accounts`
-                              : activeAccount.displayName
-                            : "Needs OAuth"}
-                      </span>
-                    </label>
+                      <div className="truncate pl-6 text-xs font-medium text-muted-foreground">
+                        {activeAccount
+                          ? platformAccounts.length > 1
+                            ? `${platformAccounts.length} connected accounts`
+                            : activeAccount.displayName
+                          : p === "TIKTOK"
+                            ? "Assisted mode"
+                            : "Not connected"}
+                      </div>
+                    </div>
                     {checked && platformAccounts.length > 1 && activeAccount && (
                       <Select
                         items={accountLabels}
@@ -629,12 +833,35 @@ export function BatchComposerClient({
                   </div>
                 );
               })}
-            </div>
+                </div>
+              </div>
+            </Section>
           </div>
 
           {/* 3. Auto-Cadence WIB Timeline */}
           <div className="p-3.5 space-y-3">
-            <h2 className="text-sm font-bold text-foreground">Schedule cadence (WIB)</h2>
+            <button
+              type="button"
+              onClick={() => toggleSection("cadence")}
+              aria-expanded={openSections.cadence}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 text-left"
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                {openSections.cadence ? (
+                  <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <h2 className="text-sm font-bold text-foreground">Schedule cadence (WIB)</h2>
+              </span>
+              <span className="truncate text-xs text-muted-foreground">
+                {scheduleMode === "now"
+                  ? "Publish now"
+                  : `${INTERVAL_LABELS[String(intervalMinutes)] ?? ""} · ${totalJobCount} jobs`}
+              </span>
+            </button>
+
+            <Section open={openSections.cadence}>
             <div className="space-y-2.5">
               <div
                 role="radiogroup"
@@ -722,9 +949,8 @@ export function BatchComposerClient({
                   </SelectContent>
                 </Select>
               </div>
-            </div>
 
-            {computedSchedule.length > 0 && (
+              {computedSchedule.length > 0 && (
               <ol className="space-y-2 border-t-2 border-border pt-3">
                 {computedSchedule.map(({ video, scheduledAtUtc }, idx) => (
                   <li key={video.id} className="flex items-baseline justify-between gap-2 text-xs">
@@ -739,7 +965,9 @@ export function BatchComposerClient({
                   </li>
                 ))}
               </ol>
-            )}
+              )}
+            </div>
+            </Section>
           </div>
         </aside>
 
@@ -767,6 +995,7 @@ export function BatchComposerClient({
           ) : (
             computedSchedule.map(({ video, pendingPlatforms, skippedPlatforms, scheduledAtUtc }, idx) => {
               const d = drafts[video.id];
+              const hasConnectedTikTok = accounts.some((a) => a.platform === "TIKTOK");
               const issues = pendingPlatforms.flatMap((platform) => {
                 const { title, caption } = resolvePlatformDraftCopy(d, video.kit, platform);
                 return validateForPlatform({
@@ -779,7 +1008,11 @@ export function BatchComposerClient({
                   attributionText: d.attributionText,
                   scheduledAt: scheduledAtUtc,
                   platformOptions:
-                    platform === "FACEBOOK" ? { postMode: d.facebookPostMode } : {},
+                    platform === "FACEBOOK"
+                      ? { postMode: d.facebookPostMode }
+                      : platform === "TIKTOK"
+                        ? { mode: hasConnectedTikTok ? d.tiktokPublishMode : "ASSISTED" }
+                        : {},
                 }).map((issue) => ({ ...issue, platform }));
               });
 
@@ -839,18 +1072,41 @@ export function BatchComposerClient({
                 </div>
 
                 <div className="p-5 space-y-5">
-                  <Tabs defaultValue="youtube" className="w-full">
+                  {(() => {
+                    const preferredTab = (
+                      pendingPlatforms[0] ??
+                      selectedPlatforms[0] ??
+                      "YOUTUBE"
+                    ).toLowerCase();
+                    const savedTab = activeTabByVideo[video.id];
+                    const allowedTabs = new Set([
+                      ...pendingPlatforms.map((p) => p.toLowerCase()),
+                      "options",
+                    ]);
+                    const currentTab =
+                      savedTab && allowedTabs.has(savedTab) ? savedTab : preferredTab;
+                    return (
+                  <Tabs
+                    value={currentTab}
+                    onValueChange={(val) =>
+                      setActiveTabByVideo((prev) => ({ ...prev, [video.id]: val }))
+                    }
+                    className="w-full"
+                  >
                     <TabsList className="flex flex-wrap h-auto">
-                      <TabsTrigger value="youtube" className="text-xs cursor-pointer">
+                      <TabsTrigger value="youtube" className="text-xs cursor-pointer max-sm:min-h-9">
                         YouTube Shorts
                       </TabsTrigger>
-                      <TabsTrigger value="facebook" className="text-xs cursor-pointer">
+                      <TabsTrigger value="facebook" className="text-xs cursor-pointer max-sm:min-h-9">
                         Facebook
                       </TabsTrigger>
-                      <TabsTrigger value="instagram" className="text-xs cursor-pointer">
+                      <TabsTrigger value="instagram" className="text-xs cursor-pointer max-sm:min-h-9">
                         Instagram
                       </TabsTrigger>
-                      <TabsTrigger value="options" className="text-xs cursor-pointer">
+                      <TabsTrigger value="tiktok" className="text-xs cursor-pointer max-sm:min-h-9">
+                        TikTok
+                      </TabsTrigger>
+                      <TabsTrigger value="options" className="text-xs cursor-pointer max-sm:min-h-9">
                         Options &amp; credits
                       </TabsTrigger>
                     </TabsList>
@@ -1087,7 +1343,110 @@ export function BatchComposerClient({
                           }
                         />
                         <p className="text-[11px] text-muted-foreground">
-                          Instagram Reels has no separate API title field; line 1 of this caption acts as the hook. Also used for assisted TikTok copy.
+                          Instagram Reels has no separate API title field; line 1 of this caption acts as the hook.
+                        </p>
+                      </div>
+                    </TabsContent>
+
+                    <TabsContent value="tiktok" className="space-y-4 pt-3">
+                      <div className="grid gap-4 xl:grid-cols-2">
+                        {video.kit && video.kit.titleVariants.length > 0 && (
+                          <div className="min-w-0 space-y-1.5">
+                            <Label htmlFor={`tt-variant-${video.id}`} className="text-xs font-bold">
+                              Prepend title variant as line 1 (optional)
+                            </Label>
+                            <Select
+                              value={
+                                video.kit.titleVariants.find((v) =>
+                                  d.tiktokCaption.trim().startsWith(v.trim())
+                                ) ?? ""
+                              }
+                              onValueChange={(val) => {
+                                if (val && video.kit) {
+                                  updateDraft(video.id, {
+                                    tiktokCaption: applyVariantToInstagramCaption(
+                                      d.tiktokCaption,
+                                      val,
+                                      video.kit.titleVariants
+                                    ),
+                                  });
+                                }
+                              }}
+                            >
+                              <SelectTrigger
+                                id={`tt-variant-${video.id}`}
+                                className="bg-secondary-background text-foreground text-xs"
+                              >
+                                <SelectValue placeholder="Keep search-led caption as-is, or pick a variant for line 1" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {video.kit.titleVariants.map((variant, i) => (
+                                  <SelectItem key={i} value={variant}>
+                                    Variant {i + 1}: {variant}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )}
+
+                        <div className="min-w-0 space-y-1.5">
+                          <Label htmlFor={`tt-mode-${video.id}`} className="text-xs font-bold">
+                            TikTok upload mode
+                          </Label>
+                          <Select
+                            items={TT_MODE_LABELS}
+                            value={d.tiktokPublishMode}
+                            onValueChange={(val) => {
+                              if (val === "DIRECT_POST" || val === "INBOX_DRAFT") {
+                                updateDraft(video.id, { tiktokPublishMode: val });
+                              }
+                            }}
+                          >
+                            <SelectTrigger
+                              id={`tt-mode-${video.id}`}
+                              className="bg-secondary-background text-foreground text-xs"
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="DIRECT_POST">
+                                Direct Post (video.publish — posts with caption)
+                              </SelectItem>
+                              <SelectItem value="INBOX_DRAFT">
+                                Inbox Drafts (video.upload — finish in TikTok app)
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between">
+                          <Label htmlFor={`tt-cap-${video.id}`} className="text-xs font-bold">
+                            TikTok caption
+                          </Label>
+                          <span
+                            className={
+                              d.tiktokCaption.length > 2200
+                                ? "tabular-num font-mono text-xs font-bold text-destructive"
+                                : "tabular-num font-mono text-xs text-muted-foreground"
+                            }
+                          >
+                            {d.tiktokCaption.length} / 2200
+                          </span>
+                        </div>
+                        <Textarea
+                          id={`tt-cap-${video.id}`}
+                          rows={4}
+                          value={d.tiktokCaption}
+                          aria-invalid={d.tiktokCaption.length > 2200}
+                          onChange={(e) =>
+                            updateDraft(video.id, { tiktokCaption: e.target.value })
+                          }
+                        />
+                        <p className="text-[11px] text-muted-foreground">
+                          Lead with your primary search keyword in the first ~100–150 chars. Uploaded to TikTok Inbox Drafts when OAuth is connected (paste caption in TikTok app), or ready for 1-click copy in Assisted Mode.
                         </p>
                       </div>
                     </TabsContent>
@@ -1196,6 +1555,8 @@ export function BatchComposerClient({
                       </div>
                     </TabsContent>
                   </Tabs>
+                    );
+                  })()}
 
                   {(blockingErrors.length > 0 || warnings.length > 0) && (
                     <div className="space-y-2 border-t-2 border-border pt-4 text-xs">
@@ -1229,6 +1590,33 @@ export function BatchComposerClient({
           })
           )}
         </section>
+      </div>
+
+      {/* Sticky Mobile Action Bar */}
+      <div className="fixed inset-x-3 bottom-3 z-30 xl:hidden">
+        <div className="neo-card flex items-center justify-between gap-3 px-3.5 py-2.5">
+          <div className="tabular-num text-xs font-bold text-foreground">
+            {activeEntries.length} {activeEntries.length === 1 ? "video" : "videos"} ({totalJobCount}{" "}
+            {totalJobCount === 1 ? "job" : "jobs"})
+          </div>
+          <Button
+            size="sm"
+            onClick={handleSubmit}
+            disabled={submitting || totalJobCount === 0}
+            className="cursor-pointer font-bold"
+          >
+            <Send className="size-3.5" aria-hidden="true" />
+            <span>
+              {submitting
+                ? scheduleMode === "now"
+                  ? "Queuing…"
+                  : "Scheduling…"
+                : scheduleMode === "now"
+                  ? "Publish now"
+                  : "Schedule all"}
+            </span>
+          </Button>
+        </div>
       </div>
     </div>
   );

@@ -160,7 +160,7 @@ async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextDu
 
     const result = await adapter.publishOrSchedule({
       jobId: job.id,
-      filePath: resolveSafeMediaPath(job.derivativePath ?? job.video.storagePath),
+      filePath: resolveSafeMediaPath(job.video.storagePath),
       durationMs: job.video.durationMs,
       width: job.video.width,
       height: job.video.height,

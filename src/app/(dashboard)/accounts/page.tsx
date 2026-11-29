@@ -26,6 +26,8 @@ export default async function AccountsPage({
     let canSetCustomThumbnails = false;
     let canCreateContent = false;
     let linkedPageName: string | null = null;
+    let followerCount: number | null = null;
+    let videoCount: number | null = null;
     if (a.capabilitiesJson) {
       try {
         const parsed = JSON.parse(a.capabilitiesJson) as {
@@ -34,11 +36,15 @@ export default async function AccountsPage({
           canCreateContent?: boolean;
           linkedPageName?: string | null;
           username?: string | null;
+          followerCount?: number | null;
+          videoCount?: number | null;
         };
         customUrl = parsed.customUrl ?? (parsed.username ? `@${parsed.username}` : null);
         canSetCustomThumbnails = Boolean(parsed.canSetCustomThumbnails);
         canCreateContent = Boolean(parsed.canCreateContent);
         linkedPageName = parsed.linkedPageName ?? null;
+        followerCount = typeof parsed.followerCount === "number" ? parsed.followerCount : null;
+        videoCount = typeof parsed.videoCount === "number" ? parsed.videoCount : null;
       } catch {
         // ignore malformed capabilities JSON
       }
@@ -55,6 +61,8 @@ export default async function AccountsPage({
       canSetCustomThumbnails,
       canCreateContent,
       linkedPageName,
+      followerCount,
+      videoCount,
     };
   });
 
@@ -62,7 +70,7 @@ export default async function AccountsPage({
     {
       id: "youtube",
       platforms: ["YOUTUBE"],
-      phase: "Phase 1 (Live)",
+      phase: "YouTube API",
       configured: Boolean(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
       redirectUri: env.GOOGLE_REDIRECT_URI,
       envHint: ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"],
@@ -75,7 +83,7 @@ export default async function AccountsPage({
     {
       id: "meta",
       platforms: ["FACEBOOK", "INSTAGRAM"],
-      phase: "Phase 2 & 3 (Live)",
+      phase: "Meta Graph API",
       configured: Boolean(env.META_APP_ID && env.META_APP_SECRET),
       redirectUri: env.META_REDIRECT_URI,
       envHint: ["META_APP_ID", "META_APP_SECRET"],
@@ -89,14 +97,18 @@ export default async function AccountsPage({
     {
       id: "tiktok",
       platforms: ["TIKTOK"],
-      phase: "Phase 4 (Assisted)",
-      configured: true,
+      phase:
+        env.TIKTOK_CLIENT_KEY && env.TIKTOK_CLIENT_SECRET
+          ? "TikTok API"
+          : "Assisted mode",
+      configured: Boolean(env.TIKTOK_CLIENT_KEY && env.TIKTOK_CLIENT_SECRET),
       redirectUri: env.TIKTOK_REDIRECT_URI,
-      envHint: [],
+      envHint: ["TIKTOK_CLIENT_KEY", "TIKTOK_CLIENT_SECRET"],
       requirements: [
-        "Default workflow: Assisted Mode (Action Required) with 1-click copy caption and pinned comment for TikTok Web Scheduler.",
-        "Unaudited Direct Post API clients are locked to SELF_ONLY and personal utility uploaders are ineligible for audit.",
-        "Optional upgrade: Inbox Draft Upload (video.upload) if scope is approved in TikTok Developer Portal.",
+        "TikTok Developer Portal: enable Login Kit (user.info.basic, user.info.profile, user.info.stats), Content Posting API (video.upload, video.publish), and Display API (video.list).",
+        "Register the exact TIKTOK_REDIRECT_URI in Login Kit Redirect URI (use Sandbox Target Users while testing).",
+        "Direct Post (video.publish) publishes directly with caption (restricted to Private / SELF_ONLY in Sandbox until audited); Inbox Drafts (video.upload) sends MP4 to TikTok app Inbox.",
+        "video.list enables automatic view, like, comment, and share syncing on the Analytics page.",
       ],
     },
   ];

@@ -65,7 +65,11 @@ export async function runAutoImportScanIfEnabled(): Promise<{
     }
   }
 
-  const refreshed = await refreshImportedHubzMetadata().catch(() => null);
+  const refreshed = await refreshImportedHubzMetadata(undefined, {
+    minStabilityMs: DEFAULT_FILE_STABILITY_MS,
+    skipUnchangedMtime: true,
+    nowMs: now.getTime(),
+  }).catch(() => null);
   const refreshedSlugs =
     refreshed?.results.filter((r) => r.status === "updated").map((r) => r.slug) ?? [];
   if (refreshedSlugs.length > 0) {

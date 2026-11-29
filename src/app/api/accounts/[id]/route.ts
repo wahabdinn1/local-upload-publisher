@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireApiAuth } from "@/lib/auth";
 import { revokeGoogleTokenBestEffort } from "@/lib/oauth/google";
+import { revokeTikTokTokenBestEffort } from "@/lib/oauth/tiktok";
 import { prisma } from "@/lib/prisma";
 
 export async function DELETE(
@@ -18,6 +19,8 @@ export async function DELETE(
 
   if (account.platform === "YOUTUBE") {
     await revokeGoogleTokenBestEffort(account.refreshTokenCiphertext ?? account.tokenCiphertext);
+  } else if (account.platform === "TIKTOK") {
+    await revokeTikTokTokenBestEffort(account.tokenCiphertext);
   }
 
   await prisma.connectedAccount.delete({ where: { id } });

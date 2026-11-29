@@ -3,6 +3,7 @@ import { ExternalLink, Send } from "lucide-react";
 import { PlatformBadge } from "@/components/platform-badge";
 import { PublishStatusBadge } from "@/components/publish-status-badge";
 import { Button } from "@/components/ui/button";
+import { TikTokUrlButton } from "@/features/history/tiktok-url-button";
 import {
   Table,
   TableBody,
@@ -13,12 +14,36 @@ import {
 } from "@/components/ui/table";
 import { prisma } from "@/lib/prisma";
 import { formatJakartaDateTime, resolveEffectiveCalendarDate } from "@/lib/time";
+import { resolveVideoDisplayTitle } from "@/lib/video-title";
 
 export const dynamic = "force-dynamic";
+
+function readTikTokModeBadge(
+  platformOptionsJson: string,
+  remotePostId: string | null
+): { label: string; title: string } {
+  try {
+    const parsed = JSON.parse(platformOptionsJson || "{}") as { mode?: string };
+    if (parsed.mode === "DIRECT_POST" || remotePostId?.startsWith("v_pub_file")) {
+      return {
+        label: "Direct Post (Private)",
+        title:
+          "Published directly to TikTok as Private (SELF_ONLY in Sandbox) — check Profile Lock tab in the TikTok app",
+      };
+    }
+  } catch {
+    // ignore malformed options
+  }
+  return {
+    label: "Inbox Draft",
+    title: "Sent to TikTok Inbox Drafts — finish posting in the TikTok app",
+  };
+}
 
 function readCommentBadge(platformOptionsJson: string): {
   label: string;
   cls: string;
+  muted?: boolean;
   title?: string;
 } | null {
   try {
@@ -31,9 +56,10 @@ function readCommentBadge(platformOptionsJson: string): {
     }
     if (parsed.commentStatus === "SKIPPED") {
       return {
-        label: "Comment skipped",
-        cls: "pill-warning",
-        title: parsed.commentError,
+        label: "No auto-comment",
+        cls: "",
+        muted: true,
+        title: parsed.commentError || "Auto-comment scope not enabled for this channel",
       };
     }
     if (parsed.commentStatus === "FAILED") {
@@ -57,7 +83,9 @@ export default async function HistoryPage() {
     orderBy: { updatedAt: "desc" },
     take: 100,
     include: {
-      video: { select: { sourceProjectSlug: true, originalName: true } },
+      video: {
+        select: { sourceProjectSlug: true, originalName: true, importedKitJson: true },
+      },
       _count: { select: { attempts: true } },
     },
   });
@@ -73,7 +101,7 @@ export default async function HistoryPage() {
         </p>
       </div>
 
-      <section className="neo-card overflow-x-auto">
+      <section className="neo-card overflow-hidden">
         {jobs.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-3 p-10 text-center">
             <h2 className="text-base font-bold text-foreground">
@@ -98,86 +126,125 @@ export default async function HistoryPage() {
             </div>
           </div>
         ) : (
-          <Table className="border-0">
-            <TableHeader>
-              <TableRow className="bg-main text-main-foreground hover:bg-main">
-                <TableHead className="font-heading font-bold text-main-foreground">
-                  Video / title
-                </TableHead>
-                <TableHead className="font-heading font-bold text-main-foreground">
-                  Platform
-                </TableHead>
-                <TableHead className="font-heading font-bold text-main-foreground">
-                  Scheduled (WIB)
-                </TableHead>
-                <TableHead className="font-heading font-bold text-main-foreground">
-                  Status
-                </TableHead>
-                <TableHead className="font-heading font-bold text-main-foreground">
-                  Attempts
-                </TableHead>
-                <TableHead className="font-heading font-bold text-main-foreground">
-                  Link
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {jobs.map((job) => (
-                <TableRow key={job.id} className="row-interactive bg-secondary-background">
-                  <TableCell className="py-3 font-bold text-foreground">
-                    {job.title || job.video.sourceProjectSlug || job.video.originalName}
-                  </TableCell>
-                  <TableCell className="py-3">
-                    <PlatformBadge platform={job.platform} />
-                  </TableCell>
-                  <TableCell className="tabular-num font-mono py-3 text-xs font-bold text-foreground whitespace-nowrap">
-                    {formatJakartaDateTime(
-                      resolveEffectiveCalendarDate({
-                        status: job.status,
-                        scheduledAtUtc: job.scheduledAtUtc,
-                        updatedAt: job.updatedAt,
-                      })
-                    )}
-                  </TableCell>
-                  <TableCell className="py-3">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <PublishStatusBadge status={job.status} />
-                      {(() => {
-                        const badge = readCommentBadge(job.platformOptionsJson);
-                        if (!badge) return null;
-                        return (
-                          <span
-                            title={badge.title}
-                            className={`${badge.cls} rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap`}
-                          >
-                            {badge.label}
-                          </span>
-                        );
-                      })()}
-                    </div>
-                  </TableCell>
-                  <TableCell className="tabular-num py-3 text-xs font-bold text-foreground">
-                    {job._count.attempts}
-                  </TableCell>
-                  <TableCell className="py-3">
-                    {job.publishedUrl ? (
-                      <a
-                        href={job.publishedUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 text-xs font-bold underline decoration-2 underline-offset-4"
-                      >
-                        <span>Open post</span>
-                        <ExternalLink className="size-3" aria-hidden="true" />
-                      </a>
-                    ) : (
-                      <span className="text-xs text-muted-foreground">-</span>
-                    )}
-                  </TableCell>
+          <div className="max-h-[75vh] overflow-auto">
+            <Table className="border-0">
+              <TableHeader className="sticky top-0 z-10">
+                <TableRow className="table-head-wash">
+                  <TableHead className="font-heading font-bold text-foreground">
+                    Video / title
+                  </TableHead>
+                  <TableHead className="font-heading font-bold text-foreground">
+                    Platform
+                  </TableHead>
+                  <TableHead className="font-heading font-bold text-foreground whitespace-nowrap">
+                    Scheduled (WIB)
+                  </TableHead>
+                  <TableHead className="font-heading font-bold text-foreground">
+                    Status
+                  </TableHead>
+                  <TableHead className="font-heading font-bold text-foreground">
+                    Attempts
+                  </TableHead>
+                  <TableHead className="font-heading font-bold text-foreground">
+                    Link
+                  </TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+              </TableHeader>
+              <TableBody>
+                {jobs.map((job) => {
+                  const displayTitle = resolveVideoDisplayTitle({
+                    jobTitle: job.title,
+                    metadataJson: job.video.importedKitJson,
+                    sourceProjectSlug: job.video.sourceProjectSlug,
+                    originalName: job.video.originalName,
+                  });
+                  return (
+                    <TableRow key={job.id} className="row-interactive bg-secondary-background">
+                      <TableCell className="py-3 font-bold text-foreground">
+                        {displayTitle}
+                      </TableCell>
+                      <TableCell className="py-3">
+                        <PlatformBadge platform={job.platform} />
+                      </TableCell>
+                      <TableCell className="tabular-num font-mono py-3 text-xs font-bold text-foreground whitespace-nowrap">
+                        {formatJakartaDateTime(
+                          resolveEffectiveCalendarDate({
+                            status: job.status,
+                            scheduledAtUtc: job.scheduledAtUtc,
+                            updatedAt: job.updatedAt,
+                          })
+                        )}
+                      </TableCell>
+                      <TableCell className="py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <PublishStatusBadge status={job.status} />
+                          {job.platform === "TIKTOK" &&
+                            job.status === "PUBLISHED" &&
+                            !job.publishedUrl &&
+                            (() => {
+                              const ttBadge = readTikTokModeBadge(
+                                job.platformOptionsJson,
+                                job.remotePostId
+                              );
+                              return (
+                                <span
+                                  title={ttBadge.title}
+                                  className="pill-info rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap"
+                                >
+                                  {ttBadge.label}
+                                </span>
+                              );
+                            })()}
+                          {(() => {
+                            const badge = readCommentBadge(job.platformOptionsJson);
+                            if (!badge) return null;
+                            if (badge.muted) {
+                              return (
+                                <span
+                                  title={badge.title}
+                                  className="text-[11px] font-medium text-muted-foreground whitespace-nowrap"
+                                >
+                                  {badge.label}
+                                </span>
+                              );
+                            }
+                            return (
+                              <span
+                                title={badge.title}
+                                className={`${badge.cls} rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap`}
+                              >
+                                {badge.label}
+                              </span>
+                            );
+                          })()}
+                        </div>
+                      </TableCell>
+                      <TableCell className="tabular-num py-3 text-xs font-bold text-foreground">
+                        {job._count.attempts}
+                      </TableCell>
+                      <TableCell className="py-3">
+                        {job.publishedUrl ? (
+                          <a
+                            href={job.publishedUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex min-h-8 items-center gap-1 text-xs font-bold underline decoration-2 underline-offset-4 whitespace-nowrap"
+                          >
+                            <span>Open post</span>
+                            <ExternalLink className="size-3" aria-hidden="true" />
+                          </a>
+                        ) : job.platform === "TIKTOK" && job.status === "PUBLISHED" ? (
+                          <TikTokUrlButton jobId={job.id} videoTitle={displayTitle} />
+                        ) : (
+                          <span className="text-xs text-muted-foreground">-</span>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
         )}
       </section>
     </div>

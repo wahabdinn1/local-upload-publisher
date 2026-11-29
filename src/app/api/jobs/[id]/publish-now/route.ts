@@ -37,10 +37,25 @@ export async function POST(
   }
 
   if (job.platform === "TIKTOK") {
-    return NextResponse.json(
-      { error: "TikTok uses assisted manual publishing via TikTok Studio." },
-      { status: 400 }
-    );
+    const connectedTikTok = job.accountId
+      ? await prisma.connectedAccount.findFirst({
+          where: { id: job.accountId, platform: "TIKTOK", status: "CONNECTED" },
+          select: { id: true },
+        })
+      : await prisma.connectedAccount.findFirst({
+          where: { platform: "TIKTOK", status: "CONNECTED" },
+          orderBy: { updatedAt: "desc" },
+          select: { id: true },
+        });
+    if (!connectedTikTok) {
+      return NextResponse.json(
+        {
+          error:
+            "No connected TikTok account found. Connect TikTok in Accounts for Inbox Draft upload, or use Assisted Mode.",
+        },
+        { status: 400 }
+      );
+    }
   }
 
   // Case 1: Already uploaded and natively scheduled on the remote platform

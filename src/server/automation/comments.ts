@@ -1,4 +1,5 @@
 import { getEnv } from "@/lib/env";
+import { DEFAULT_API_TIMEOUT_MS, fetchWithTimeout } from "@/lib/http";
 import { getValidGoogleAccessToken, YOUTUBE_CAPTION_SCOPE } from "@/lib/oauth/google";
 import { getValidMetaAccountToken } from "@/lib/oauth/meta";
 import { prisma } from "@/lib/prisma";
@@ -88,23 +89,28 @@ export async function postYouTubeFirstComment(opts: {
   }
 
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const res = await fetchImpl(YT_COMMENT_THREADS_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${opts.accessToken}`,
-      "Content-Type": "application/json; charset=UTF-8",
-    },
-    body: JSON.stringify({
-      snippet: {
-        videoId: opts.videoId,
-        topLevelComment: {
-          snippet: {
-            textOriginal: opts.text.trim(),
+  const res = await fetchWithTimeout(
+    YT_COMMENT_THREADS_URL,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opts.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+      },
+      body: JSON.stringify({
+        snippet: {
+          videoId: opts.videoId,
+          topLevelComment: {
+            snippet: {
+              textOriginal: opts.text.trim(),
+            },
           },
         },
-      },
-    }),
-  });
+      }),
+    },
+    DEFAULT_API_TIMEOUT_MS,
+    fetchImpl
+  );
 
   const data = (await res.json().catch(() => ({}))) as {
     id?: string;
@@ -126,11 +132,13 @@ export async function postYouTubeFirstComment(opts: {
   return { status: "POSTED", commentId: data.id };
 }
 
-export async function postFacebookFirstComment(opts: {
-  videoId: string;
+async function postMetaFirstComment(opts: {
+  nodeId: string;
   text: string;
   accessToken: string;
   graphVersion: string;
+  platformLabel: "Facebook" | "Instagram";
+  requiredScope: "pages_manage_engagement" | "instagram_manage_comments";
   fetchImpl?: typeof fetch;
 }): Promise<CommentPostOutcome> {
   const fetchImpl = opts.fetchImpl ?? fetch;
@@ -139,13 +147,15 @@ export async function postFacebookFirstComment(opts: {
     access_token: opts.accessToken,
   });
 
-  const res = await fetchImpl(
-    `https://graph.facebook.com/${opts.graphVersion}/${encodeURIComponent(opts.videoId)}/comments`,
+  const res = await fetchWithTimeout(
+    `https://graph.facebook.com/${opts.graphVersion}/${encodeURIComponent(opts.nodeId)}/comments`,
     {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: body.toString(),
-    }
+    },
+    DEFAULT_API_TIMEOUT_MS,
+    fetchImpl
   );
   const data = (await res.json().catch(() => ({}))) as {
     id?: string;
@@ -153,11 +163,11 @@ export async function postFacebookFirstComment(opts: {
   };
 
   if (!res.ok || !data.id) {
-    const msg = data.error?.message ?? `Facebook comment failed (HTTP ${res.status})`;
+    const msg = data.error?.message ?? `${opts.platformLabel} comment failed (HTTP ${res.status})`;
     if (isMetaPermissionFailure(res.status, data)) {
       return {
         status: "SKIPPED",
-        reason: `Facebook auto-comment requires pages_manage_engagement: ${msg}`,
+        reason: `${opts.platformLabel} auto-comment requires ${opts.requiredScope}: ${msg}`,
       };
     }
     return { status: "FAILED", reason: msg };
@@ -166,44 +176,40 @@ export async function postFacebookFirstComment(opts: {
   return { status: "POSTED", commentId: data.id };
 }
 
-export async function postInstagramFirstComment(opts: {
+export function postFacebookFirstComment(opts: {
+  videoId: string;
+  text: string;
+  accessToken: string;
+  graphVersion: string;
+  fetchImpl?: typeof fetch;
+}): Promise<CommentPostOutcome> {
+  return postMetaFirstComment({
+    nodeId: opts.videoId,
+    text: opts.text,
+    accessToken: opts.accessToken,
+    graphVersion: opts.graphVersion,
+    platformLabel: "Facebook",
+    requiredScope: "pages_manage_engagement",
+    fetchImpl: opts.fetchImpl,
+  });
+}
+
+export function postInstagramFirstComment(opts: {
   mediaId: string;
   text: string;
   accessToken: string;
   graphVersion: string;
   fetchImpl?: typeof fetch;
 }): Promise<CommentPostOutcome> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const body = new URLSearchParams({
-    message: opts.text.trim(),
-    access_token: opts.accessToken,
+  return postMetaFirstComment({
+    nodeId: opts.mediaId,
+    text: opts.text,
+    accessToken: opts.accessToken,
+    graphVersion: opts.graphVersion,
+    platformLabel: "Instagram",
+    requiredScope: "instagram_manage_comments",
+    fetchImpl: opts.fetchImpl,
   });
-
-  const res = await fetchImpl(
-    `https://graph.facebook.com/${opts.graphVersion}/${encodeURIComponent(opts.mediaId)}/comments`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: body.toString(),
-    }
-  );
-  const data = (await res.json().catch(() => ({}))) as {
-    id?: string;
-    error?: { code?: number; message?: string };
-  };
-
-  if (!res.ok || !data.id) {
-    const msg = data.error?.message ?? `Instagram comment failed (HTTP ${res.status})`;
-    if (isMetaPermissionFailure(res.status, data)) {
-      return {
-        status: "SKIPPED",
-        reason: `Instagram auto-comment requires instagram_manage_comments: ${msg}`,
-      };
-    }
-    return { status: "FAILED", reason: msg };
-  }
-
-  return { status: "POSTED", commentId: data.id };
 }
 
 export async function postAutoCommentForJob(jobId: string): Promise<CommentPostOutcome | null> {

@@ -52,6 +52,7 @@ import type { UploadProgressSnapshot } from "@/server/platforms/types";
 type QueueJob = {
   id: string;
   platform: string;
+  accountId: string | null;
   status: string;
   title: string | null;
   caption: string;
@@ -159,7 +160,7 @@ function getJobProgressInfo(
     case "ACTION_REQUIRED":
       return {
         value: 50,
-        label: "Ready for manual TikTok upload",
+        label: "Action required (manual upload)",
         detailParts: ["Copy caption and mark published when done"],
       };
     case "FAILED":
@@ -212,17 +213,22 @@ export function QueueClient({
     setRetryingAll(true);
     try {
       const res = await fetch("/api/queue/retry-all", { method: "POST" });
-      const data = (await res.json().catch(() => ({}))) as { count?: number; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        count?: number;
+        updates?: Array<{ id: string; status: string }>;
+        error?: string;
+      };
       if (!res.ok) {
         toast.error(data.error ?? "Failed to retry failed jobs.");
         return;
       }
+      const statusById = new Map((data.updates ?? []).map((u) => [u.id, u.status]));
       setJobs((prev) =>
         prev.map((j) =>
-          j.status === "FAILED" || j.status === "RETRY_WAIT"
+          statusById.has(j.id)
             ? {
                 ...j,
-                status: j.platform === "YOUTUBE" || j.platform === "FACEBOOK" ? "READY" : "SCHEDULED",
+                status: statusById.get(j.id)!,
                 attemptCount: 0,
                 nextRetryAt: null,
                 lastErrorMessage: null,
@@ -490,7 +496,7 @@ export function QueueClient({
             Publish queue
           </h1>
           <p className="text-sm text-muted-foreground">
-            Live local worker dispatch progress, upload throughput, and assisted TikTok tasks.
+            Live local worker dispatch progress, upload throughput, TikTok Inbox Drafts, and assisted tasks.
           </p>
         </div>
 
@@ -734,39 +740,40 @@ export function QueueClient({
                       </Button>
                     )}
 
-                    {job.platform === "TIKTOK" && (
-                      <>
-                        <Button
-                          size="xs"
-                          variant="neutral"
-                          nativeButton={false}
-                          render={
-                            <a
-                              href="https://www.tiktok.com/tiktokstudio/upload"
-                              target="_blank"
-                              rel="noreferrer"
-                            />
-                          }
-                        >
-                          <ExternalLink className="size-3.5" aria-hidden="true" />
-                          <span>TikTok Studio</span>
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="default"
-                          onClick={() => {
-                            setCompleteJob(job);
-                            setPublishedUrl("");
-                          }}
-                          className="cursor-pointer font-bold"
-                        >
-                          <CheckCircle2 className="size-3.5" aria-hidden="true" />
-                          <span>Mark published</span>
-                        </Button>
-                      </>
-                    )}
+                    {job.platform === "TIKTOK" &&
+                      (job.status === "ACTION_REQUIRED" || !job.accountId) && (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="neutral"
+                            nativeButton={false}
+                            render={
+                              <a
+                                href="https://www.tiktok.com/tiktokstudio/upload"
+                                target="_blank"
+                                rel="noreferrer"
+                              />
+                            }
+                          >
+                            <ExternalLink className="size-3.5" aria-hidden="true" />
+                            <span>TikTok Studio</span>
+                          </Button>
+                          <Button
+                            size="xs"
+                            variant="default"
+                            onClick={() => {
+                              setCompleteJob(job);
+                              setPublishedUrl("");
+                            }}
+                            className="cursor-pointer font-bold"
+                          >
+                            <CheckCircle2 className="size-3.5" aria-hidden="true" />
+                            <span>Mark published</span>
+                          </Button>
+                        </>
+                      )}
 
-                    {job.platform !== "TIKTOK" && job.status === "SCHEDULED" && (
+                    {job.status === "SCHEDULED" && (
                       <>
                         <Button
                           type="button"
@@ -777,7 +784,13 @@ export function QueueClient({
                           className="cursor-pointer font-bold"
                         >
                           <Zap className="size-3.5" aria-hidden="true" />
-                          <span>{publishingNowId === job.id ? "Starting…" : "Publish now"}</span>
+                          <span>
+                            {publishingNowId === job.id
+                              ? "Starting…"
+                              : job.platform === "TIKTOK"
+                                ? "Send to Inbox"
+                                : "Publish now"}
+                          </span>
                         </Button>
                         <Button
                           type="button"

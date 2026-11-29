@@ -16,6 +16,37 @@ export type ValidationCandidate = {
 const MINUTE_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+export function resolveQueuedJobStatus(opts: {
+  platform: Platform;
+  accountId: string | null | undefined;
+  scheduledAt: Date;
+  nowMs?: number;
+}): "ACTION_REQUIRED" | "READY" | "SCHEDULED" {
+  const nowMs = opts.nowMs ?? Date.now();
+  const leadMs = opts.scheduledAt.getTime() - nowMs;
+
+  if (opts.platform === "TIKTOK" && !opts.accountId) {
+    return "ACTION_REQUIRED";
+  }
+  // YouTube supports native publishAt for any slot
+  if (opts.platform === "YOUTUBE" && opts.accountId) {
+    return "READY";
+  }
+  // Facebook supports native scheduled_publish_time >= 10m ahead or immediate publish <= 2m;
+  // slots between 2m and 10m must wait locally as SCHEDULED to avoid premature live publish
+  if (
+    opts.platform === "FACEBOOK" &&
+    opts.accountId &&
+    (leadMs <= 2 * MINUTE_MS || leadMs >= 10 * MINUTE_MS)
+  ) {
+    return "READY";
+  }
+  if (opts.platform === "TIKTOK" && opts.accountId && leadMs <= 2 * MINUTE_MS) {
+    return "READY";
+  }
+  return "SCHEDULED";
+}
+
 export function validateForPlatform(input: ValidationCandidate): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
   const now = input.now ?? new Date();
@@ -116,13 +147,29 @@ export function validateForPlatform(input: ValidationCandidate): ValidationIssue
   }
 
   if (input.platform === "TIKTOK") {
-    issues.push({
-      level: "warning",
-      code: "TIKTOK_ASSISTED_WORKFLOW",
-      message:
-        "TikTok MVP uses Assisted Mode (Action Required) via TikTok Web Scheduler because unaudited Direct Post clients are locked to SELF_ONLY.",
-      suggestedAction: "MANUAL_ACTION",
-    });
+    if (fullCaption.length > 2200) {
+      issues.push({
+        level: "error",
+        code: "TIKTOK_CAPTION_TOO_LONG",
+        message: `TikTok caption max length is 2,200 characters (currently ${fullCaption.length}).`,
+      });
+    }
+    if (durationSec != null && (durationSec < 3 || durationSec > 600)) {
+      issues.push({
+        level: "warning",
+        code: "TIKTOK_DURATION_LIMIT",
+        message: `TikTok video uploads recommend 3 seconds to 10 minutes (this video is ${durationSec.toFixed(1)}s).`,
+      });
+    }
+    if (opts.mode !== "INBOX_DRAFT" && opts.mode !== "DIRECT_POST") {
+      issues.push({
+        level: "warning",
+        code: "TIKTOK_ASSISTED_WORKFLOW",
+        message:
+          "No connected TikTok account — job will queue in Assisted Mode (1-click caption copy via TikTok Web Scheduler). Connect TikTok in Accounts for Direct Post or Inbox Draft uploads.",
+        suggestedAction: "MANUAL_ACTION",
+      });
+    }
   }
 
   return issues;

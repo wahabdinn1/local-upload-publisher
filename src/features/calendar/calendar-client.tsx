@@ -23,11 +23,23 @@ function toJakartaDateKey(date: Date): string {
   return utcToJakartaLocalInput(date).slice(0, 10);
 }
 
+function dateKeyToPickerDate(dateKey: string): Date {
+  const [y, m, d] = dateKey.split("-").map(Number);
+  return new Date(y, m - 1, d);
+}
+
+function pickerDateToDateKey(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
 export function CalendarClient({ jobs }: { jobs: CalendarJob[] }) {
   const router = useRouter();
-  const [selectedDate, setSelectedDate] = useState<Date | undefined>(new Date());
+  const [selectedDate, setSelectedDate] = useState<Date | undefined>(() =>
+    dateKeyToPickerDate(toJakartaDateKey(new Date()))
+  );
   const [syncing, setSyncing] = useState(false);
-  const selectedKey = selectedDate ? toJakartaDateKey(selectedDate) : null;
+  const selectedKey = selectedDate ? pickerDateToDateKey(selectedDate) : null;
 
   const dayJobs = useMemo(() => {
     if (!selectedKey) return jobs;
@@ -36,7 +48,7 @@ export function CalendarClient({ jobs }: { jobs: CalendarJob[] }) {
 
   const busyDates = useMemo(() => {
     const keys = new Set(jobs.map((j) => toJakartaDateKey(new Date(j.scheduledAtUtc))));
-    return Array.from(keys).map((k) => new Date(`${k}T00:00:00+07:00`));
+    return Array.from(keys).map(dateKeyToPickerDate);
   }, [jobs]);
 
   async function handleSyncStatus() {
@@ -148,7 +160,7 @@ export function CalendarClient({ jobs }: { jobs: CalendarJob[] }) {
                   type="button"
                   size="xs"
                   variant="neutral"
-                  onClick={() => setSelectedDate(new Date())}
+                  onClick={() => setSelectedDate(dateKeyToPickerDate(toJakartaDateKey(new Date())))}
                   className="cursor-pointer font-bold"
                 >
                   <span>Today</span>

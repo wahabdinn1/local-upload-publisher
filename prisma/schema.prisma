@@ -107,7 +107,6 @@ model PostMetricSnapshot {
 
   @@unique([jobId, dateKey])
   @@index([dateKey])
-  @@index([jobId, dateKey])
 }
 
 model PublishAttempt {

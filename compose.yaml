@@ -32,8 +32,8 @@ services:
     volumes:
       - app-data:/app/data
       - ./media:/app/media
-      - ${HUBZ_PROJECTS_HOST_PATH:-C:/Users/habdinn/Documents/hubz-video/projects}:/app/projects:ro
-      - ${HUBZ_TOOLKIT_PROJECTS_HOST_PATH:-C:/Users/habdinn/Documents/hubz-video/claude-code-video-toolkit/projects}:/app/toolkit-projects:ro
+      - ${HUBZ_PROJECTS_HOST_PATH:-./projects}:/app/projects:ro
+      - ${HUBZ_TOOLKIT_PROJECTS_HOST_PATH:-./toolkit-projects}:/app/toolkit-projects:ro
     restart: unless-stopped
 
   worker:
@@ -54,8 +54,8 @@ services:
     volumes:
       - app-data:/app/data
       - ./media:/app/media
-      - ${HUBZ_PROJECTS_HOST_PATH:-C:/Users/habdinn/Documents/hubz-video/projects}:/app/projects:ro
-      - ${HUBZ_TOOLKIT_PROJECTS_HOST_PATH:-C:/Users/habdinn/Documents/hubz-video/claude-code-video-toolkit/projects}:/app/toolkit-projects:ro
+      - ${HUBZ_PROJECTS_HOST_PATH:-./projects}:/app/projects:ro
+      - ${HUBZ_TOOLKIT_PROJECTS_HOST_PATH:-./toolkit-projects}:/app/toolkit-projects:ro
     restart: unless-stopped
     depends_on:
       - web

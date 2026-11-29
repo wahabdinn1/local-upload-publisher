@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { extractTryCloudflareUrl, parseByteRangeHeader } from "./tunnel";
+import {
+  createSignedMediaHttpServer,
+  extractTryCloudflareUrl,
+  parseByteRangeHeader,
+  probePublicTunnelHealth,
+} from "./tunnel";
 
 test("extractTryCloudflareUrl extracts quick tunnel HTTPS URL from cloudflared stderr log", () => {
   const sample = `
@@ -25,4 +30,53 @@ test("parseByteRangeHeader handles standard, open-ended, and invalid byte ranges
   });
   assert.equal(parseByteRangeHeader("bytes=12000-13000", 10_000), null);
   assert.equal(parseByteRangeHeader(undefined, 10_000), null);
+});
+
+test("probePublicTunnelHealth returns true for 200 /health and false on 530 or DNS error", async () => {
+  const okFetch: typeof fetch = async () => new Response("ok", { status: 200 });
+  assert.equal(
+    await probePublicTunnelHealth("https://demo.trycloudflare.com", { fetchImpl: okFetch }),
+    true
+  );
+
+  const err530Fetch: typeof fetch = async () => new Response("error", { status: 530 });
+  assert.equal(
+    await probePublicTunnelHealth("https://dead.trycloudflare.com", { fetchImpl: err530Fetch }),
+    false
+  );
+
+  const dnsFailFetch: typeof fetch = async () => {
+    throw new TypeError("fetch failed (ENOTFOUND)");
+  };
+  assert.equal(
+    await probePublicTunnelHealth("https://nxdomain.trycloudflare.com", {
+      fetchImpl: dnsFailFetch,
+    }),
+    false
+  );
+});
+
+test("createSignedMediaHttpServer handles /health, invalid signatures, and unknown routes without crashing", async () => {
+  const server = createSignedMediaHttpServer(0);
+  await new Promise<void>((resolve) => {
+    if (server.listening) resolve();
+    else server.once("listening", resolve);
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const health = await fetch(`${base}/health`);
+    assert.equal(health.status, 200);
+    assert.equal(await health.text(), "ok");
+
+    const forbidden = await fetch(`${base}/media/vid123?expires=9999999999&signature=bad`);
+    assert.equal(forbidden.status, 403);
+
+    const notFound = await fetch(`${base}/unknown/path`);
+    assert.equal(notFound.status, 404);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { DEFAULT_API_TIMEOUT_MS, fetchWithTimeout, UPLOAD_CHUNK_TIMEOUT_MS } from "@/lib/http";
 import { getValidGoogleAccessToken, YOUTUBE_CAPTION_SCOPE } from "@/lib/oauth/google";
 import { prisma } from "@/lib/prisma";
 import { classifyHttpErrorRetryable, PlatformApiError } from "../publishing/retry";
@@ -135,14 +136,19 @@ export async function probeResumableUploadOffset(
   accessToken: string,
   fetchImpl: typeof fetch = fetch
 ): Promise<ResumableProbeResult> {
-  const res = await fetchImpl(uploadUrl, {
-    method: "PUT",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Length": "0",
-      "Content-Range": `bytes */${totalBytes}`,
+  const res = await fetchWithTimeout(
+    uploadUrl,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Length": "0",
+        "Content-Range": `bytes */${totalBytes}`,
+      },
     },
-  });
+    DEFAULT_API_TIMEOUT_MS,
+    fetchImpl
+  );
 
   if (res.status === 308) {
     return {
@@ -203,16 +209,21 @@ export async function uploadFileResumableChunks(opts: {
       const slice = bytesRead === length ? buffer : buffer.subarray(0, bytesRead);
       const end = offset + slice.length - 1;
 
-      const res = await fetchImpl(opts.uploadUrl, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${opts.accessToken}`,
-          "Content-Type": "video/mp4",
-          "Content-Length": String(slice.length),
-          "Content-Range": `bytes ${offset}-${end}/${totalBytes}`,
+      const res = await fetchWithTimeout(
+        opts.uploadUrl,
+        {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${opts.accessToken}`,
+            "Content-Type": "video/mp4",
+            "Content-Length": String(slice.length),
+            "Content-Range": `bytes ${offset}-${end}/${totalBytes}`,
+          },
+          body: new Uint8Array(slice),
         },
-        body: new Uint8Array(slice),
-      });
+        UPLOAD_CHUNK_TIMEOUT_MS,
+        fetchImpl
+      );
 
       if (res.status === 308) {
         const acknowledgedOffset = parseGoogleRangeHeader(res.headers.get("range"));
@@ -328,7 +339,7 @@ async function uploadOptionalThumbnail(
   if (!fs.existsSync(thumbPath)) return null;
   const { buffer, mimeType } = await prepareThumbnailBuffer(thumbPath);
   const url = `${YT_THUMBNAILS_URL}?videoId=${encodeURIComponent(videoId)}&uploadType=media`;
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -375,7 +386,7 @@ async function uploadOptionalCaption(
     "",
   ].join("\r\n");
 
-  const res = await fetch(YT_CAPTIONS_URL, {
+  const res = await fetchWithTimeout(YT_CAPTIONS_URL, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -412,9 +423,12 @@ export async function findRecentUploadedYouTubeVideo(opts: {
   const normalizedExpected = opts.expectedTitle.trim().toLowerCase();
   if (!normalizedExpected) return null;
 
-  const chRes = await fetchImpl(`${YT_CHANNELS_URL}?part=contentDetails&mine=true`, {
-    headers: { Authorization: `Bearer ${opts.accessToken}` },
-  });
+  const chRes = await fetchWithTimeout(
+    `${YT_CHANNELS_URL}?part=contentDetails&mine=true`,
+    { headers: { Authorization: `Bearer ${opts.accessToken}` } },
+    DEFAULT_API_TIMEOUT_MS,
+    fetchImpl
+  );
   if (!chRes.ok) return null;
   const chData = (await chRes.json().catch(() => ({}))) as {
     items?: Array<{ contentDetails?: { relatedPlaylists?: { uploads?: string } } }>;
@@ -425,9 +439,12 @@ export async function findRecentUploadedYouTubeVideo(opts: {
   const listUrl = `${YT_PLAYLIST_ITEMS_URL}?part=snippet&playlistId=${encodeURIComponent(
     uploadsPlaylistId
   )}&maxResults=10`;
-  const listRes = await fetchImpl(listUrl, {
-    headers: { Authorization: `Bearer ${opts.accessToken}` },
-  });
+  const listRes = await fetchWithTimeout(
+    listUrl,
+    { headers: { Authorization: `Bearer ${opts.accessToken}` } },
+    DEFAULT_API_TIMEOUT_MS,
+    fetchImpl
+  );
   if (!listRes.ok) return null;
   const listData = (await listRes.json().catch(() => ({}))) as {
     items?: Array<{
@@ -464,20 +481,25 @@ export async function publishYouTubeVideoNow(opts: {
   fetchImpl?: typeof fetch;
 }): Promise<void> {
   const fetchImpl = opts.fetchImpl ?? fetch;
-  const res = await fetchImpl(`${YT_VIDEOS_URL}?part=status`, {
-    method: "PUT",
-    headers: {
-      Authorization: `Bearer ${opts.accessToken}`,
-      "Content-Type": "application/json; charset=UTF-8",
-    },
-    body: JSON.stringify({
-      id: opts.videoId,
-      status: {
-        privacyStatus: "public",
-        selfDeclaredMadeForKids: Boolean(opts.selfDeclaredMadeForKids),
+  const res = await fetchWithTimeout(
+    `${YT_VIDEOS_URL}?part=status`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${opts.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
       },
-    }),
-  });
+      body: JSON.stringify({
+        id: opts.videoId,
+        status: {
+          privacyStatus: "public",
+          selfDeclaredMadeForKids: Boolean(opts.selfDeclaredMadeForKids),
+        },
+      }),
+    },
+    DEFAULT_API_TIMEOUT_MS,
+    fetchImpl
+  );
   if (!res.ok) {
     throw await parseGoogleApiError(res, "YouTube publish-now update failed");
   }
@@ -524,53 +546,57 @@ export async function syncYouTubeScheduledJobs(): Promise<{
   let updatedToPublished = 0;
 
   for (const [accountId, jobs] of byAccount.entries()) {
-    const { accessToken } = await getValidGoogleAccessToken(accountId);
-    for (let i = 0; i < jobs.length; i += 50) {
-      const batch = jobs.slice(i, i + 50);
-      const ids = batch.map((j) => j.remotePostId!).join(",");
-      const url = `${YT_VIDEOS_URL}?part=snippet,status&id=${encodeURIComponent(ids)}`;
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      if (!res.ok) continue;
+    try {
+      const { accessToken } = await getValidGoogleAccessToken(accountId);
+      for (let i = 0; i < jobs.length; i += 50) {
+        const batch = jobs.slice(i, i + 50);
+        const ids = batch.map((j) => j.remotePostId!).join(",");
+        const url = `${YT_VIDEOS_URL}?part=snippet,status&id=${encodeURIComponent(ids)}`;
+        const res = await fetchWithTimeout(url, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!res.ok) continue;
 
-      const data = (await res.json().catch(() => ({}))) as {
-        items?: Array<{
-          id?: string;
-          snippet?: { publishedAt?: string };
-          status?: { privacyStatus?: string; publishAt?: string };
-        }>;
-      };
-      const itemByVideoId = new Map(
-        (data.items ?? [])
-          .filter((item) => Boolean(item.id))
-          .map((item) => [item.id!, item])
-      );
+        const data = (await res.json().catch(() => ({}))) as {
+          items?: Array<{
+            id?: string;
+            snippet?: { publishedAt?: string };
+            status?: { privacyStatus?: string; publishAt?: string };
+          }>;
+        };
+        const itemByVideoId = new Map(
+          (data.items ?? [])
+            .filter((item) => Boolean(item.id))
+            .map((item) => [item.id!, item])
+        );
 
-      for (const job of batch) {
-        checked += 1;
-        const remoteItem = itemByVideoId.get(job.remotePostId!);
-        if (!remoteItem?.status) continue;
-        if (classifyYouTubeVideoRemoteStatus(remoteItem.status) === "PUBLISHED") {
-          const remotePublishedMs = remoteItem.snippet?.publishedAt
-            ? Date.parse(remoteItem.snippet.publishedAt)
-            : NaN;
-          const actualPublishedAt = Number.isFinite(remotePublishedMs)
-            ? new Date(remotePublishedMs)
-            : now;
-          const needsDateUpdate = job.scheduledAtUtc.getTime() > now.getTime();
-          if (job.status !== "PUBLISHED" || needsDateUpdate) {
-            await prisma.publishJob.update({
-              where: { id: job.id },
-              data: {
-                status: "PUBLISHED",
-                ...(needsDateUpdate ? { scheduledAtUtc: actualPublishedAt } : {}),
-              },
-            });
-            updatedToPublished += 1;
+        for (const job of batch) {
+          checked += 1;
+          const remoteItem = itemByVideoId.get(job.remotePostId!);
+          if (!remoteItem?.status) continue;
+          if (classifyYouTubeVideoRemoteStatus(remoteItem.status) === "PUBLISHED") {
+            const remotePublishedMs = remoteItem.snippet?.publishedAt
+              ? Date.parse(remoteItem.snippet.publishedAt)
+              : NaN;
+            const actualPublishedAt = Number.isFinite(remotePublishedMs)
+              ? new Date(remotePublishedMs)
+              : now;
+            const needsDateUpdate = job.scheduledAtUtc.getTime() > now.getTime();
+            if (job.status !== "PUBLISHED" || needsDateUpdate) {
+              await prisma.publishJob.update({
+                where: { id: job.id },
+                data: {
+                  status: "PUBLISHED",
+                  ...(needsDateUpdate ? { scheduledAtUtc: actualPublishedAt } : {}),
+                },
+              });
+              updatedToPublished += 1;
+            }
           }
         }
       }
+    } catch (err) {
+      console.error(`[youtube] Failed to reconcile scheduled jobs for account ${accountId}:`, err);
     }
   }
 
@@ -582,7 +608,7 @@ async function checkExistingVideoStatus(
   accessToken: string
 ): Promise<PublishResult | null> {
   const url = `${YT_VIDEOS_URL}?part=status&id=${encodeURIComponent(videoId)}`;
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) return null;
@@ -741,7 +767,7 @@ export const youtubeAdapter: PlatformAdapter = {
     }
 
     if (!videoId && !uploadUrl) {
-      const initRes = await fetch(YT_UPLOAD_URL, {
+      const initRes = await fetchWithTimeout(YT_UPLOAD_URL, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${accessToken}`,

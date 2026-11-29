@@ -52,11 +52,25 @@ const NAV_SYSTEM = [
   { title: "Settings", href: "/settings", icon: Settings },
 ];
 
-export function AppSidebar() {
+export type SidebarCounts = {
+  library?: number;
+  queue?: number;
+  history?: number;
+  accounts?: number;
+};
+
+export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
   const pathname = usePathname();
   const router = useRouter();
   const { state, toggleSidebar } = useSidebar();
   const isCollapsed = state === "collapsed";
+
+  const countByHref: Record<string, number | undefined> = {
+    "/library": counts?.library,
+    "/queue": counts?.queue,
+    "/history": counts?.history,
+    "/accounts": counts?.accounts,
+  };
 
   async function handleLogout() {
     await fetch("/api/auth/logout", { method: "POST" });
@@ -70,6 +84,7 @@ export function AppSidebar() {
         item.href === "/"
           ? pathname === "/"
           : pathname === item.href || pathname.startsWith(`${item.href}/`);
+      const badgeCount = countByHref[item.href];
       return (
         <SidebarMenuItem key={item.href}>
           <SidebarMenuButton
@@ -79,7 +94,20 @@ export function AppSidebar() {
             className="h-9 font-bold group-data-[collapsible=icon]:size-10! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0!"
           >
             <item.icon className="size-4 shrink-0" aria-hidden="true" />
-            <span className="group-data-[collapsible=icon]:hidden">{item.title}</span>
+            <span className="min-w-0 flex-1 truncate group-data-[collapsible=icon]:hidden">
+              {item.title}
+            </span>
+            {typeof badgeCount === "number" && badgeCount > 0 && (
+              <span
+                className={
+                  isActive
+                    ? "tabular-num ml-auto text-xs font-bold text-main-foreground group-data-[collapsible=icon]:hidden"
+                    : "tabular-num ml-auto text-xs font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
+                }
+              >
+                {badgeCount}
+              </span>
+            )}
           </SidebarMenuButton>
         </SidebarMenuItem>
       );
@@ -156,7 +184,7 @@ export function AppSidebar() {
           </SidebarGroupContent>
         </SidebarGroup>
 
-        <SidebarGroup className="px-2.5 py-2 group-data-[collapsible=icon]:px-2 group-data-[collapsible=icon]:py-2.5">
+        <SidebarGroup className="border-t-2 border-border px-2.5 py-2.5 group-data-[collapsible=icon]:px-2 group-data-[collapsible=icon]:py-2.5">
           <SidebarGroupLabel className="text-xs font-heading font-bold text-foreground group-data-[collapsible=icon]:hidden">
             Workspace
           </SidebarGroupLabel>

@@ -15,25 +15,42 @@ function resolveSqliteFilePath(databaseUrl: string): string {
 }
 
 function ensureDatabaseDirectoryAndWal(databaseUrl: string) {
-  if (globalForPrisma.walInitialized) return;
   const filePath = resolveSqliteFilePath(databaseUrl);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const db = new Database(filePath);
   try {
     db.pragma("journal_mode = WAL");
-    db.pragma("busy_timeout = 5000");
-    db.pragma("foreign_keys = ON");
   } finally {
     db.close();
   }
-  globalForPrisma.walInitialized = true;
+}
+
+export function createPrismaClientForUrl(url: string): PrismaClient {
+  ensureDatabaseDirectoryAndWal(url);
+  const baseAdapter = new PrismaBetterSqlite3({ url, timeout: 5000 });
+  const adapter = {
+    provider: "sqlite" as const,
+    adapterName: baseAdapter.adapterName,
+    async connect() {
+      const conn = await baseAdapter.connect();
+      await conn.executeRaw({ sql: "PRAGMA foreign_keys = ON", args: [], argTypes: [] });
+      return conn;
+    },
+    async connectToShadowDb() {
+      const conn = await baseAdapter.connectToShadowDb();
+      await conn.executeRaw({ sql: "PRAGMA foreign_keys = ON", args: [], argTypes: [] });
+      return conn;
+    },
+  };
+  return new PrismaClient({ adapter });
 }
 
 function createPrismaClient(): PrismaClient {
   const url = process.env.DATABASE_URL || "file:./data/social-publisher.db";
-  ensureDatabaseDirectoryAndWal(url);
-  const adapter = new PrismaBetterSqlite3({ url });
-  return new PrismaClient({ adapter });
+  if (!globalForPrisma.walInitialized) {
+    globalForPrisma.walInitialized = true;
+  }
+  return createPrismaClientForUrl(url);
 }
 
 function hasCurrentModels(client: PrismaClient | undefined): client is PrismaClient {

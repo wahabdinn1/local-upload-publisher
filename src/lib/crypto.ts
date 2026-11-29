@@ -42,9 +42,30 @@ export function decryptSecret(payload: string): string {
   return decrypted.toString("utf8");
 }
 
+let ephemeralDevSigningSecret: string | null = null;
+let warnedMissingSigningSecret = false;
+
 function getSigningSecret(): string {
   const env = getEnv();
-  return env.MEDIA_SIGNING_SECRET || env.TOKEN_ENCRYPTION_KEY_BASE64 || env.APP_ACCESS_PASSWORD;
+  const configured = env.MEDIA_SIGNING_SECRET.trim();
+  if (configured) {
+    return configured;
+  }
+  if (env.NODE_ENV === "production") {
+    throw new Error(
+      "MEDIA_SIGNING_SECRET is required in production (generate 32 random bytes in base64)."
+    );
+  }
+  if (!ephemeralDevSigningSecret) {
+    ephemeralDevSigningSecret = crypto.randomBytes(32).toString("base64");
+    if (!warnedMissingSigningSecret && env.NODE_ENV !== "test") {
+      warnedMissingSigningSecret = true;
+      console.warn(
+        "[security] MEDIA_SIGNING_SECRET is not set; using an ephemeral per-process secret."
+      );
+    }
+  }
+  return ephemeralDevSigningSecret;
 }
 
 export function createHmacSignature(message: string): string {
@@ -62,25 +83,32 @@ export function verifyHmacSignature(message: string, signature: string): boolean
   return crypto.timingSafeEqual(a, b);
 }
 
-export function signMediaAsset(assetId: string, ttlSeconds?: number): {
+export function signMediaAsset(
+  assetId: string,
+  ttlSeconds?: number,
+  kind = ""
+): {
   expires: number;
   signature: string;
 } {
   const ttl = ttlSeconds ?? getEnv().MEDIA_URL_TTL_SECONDS;
   const expires = Math.floor(Date.now() / 1000) + ttl;
-  const signature = createHmacSignature(`media:${assetId}:${expires}`);
+  const normalizedKind = kind.trim();
+  const signature = createHmacSignature(`media:${assetId}:${normalizedKind}:${expires}`);
   return { expires, signature };
 }
 
 export function verifySignedMediaAsset(
   assetId: string,
   expiresRaw: string | null,
-  signature: string | null
+  signature: string | null,
+  kind = ""
 ): boolean {
   if (!expiresRaw || !signature) return false;
   const expires = Number(expiresRaw);
   if (!Number.isFinite(expires) || expires < Math.floor(Date.now() / 1000)) {
     return false;
   }
-  return verifyHmacSignature(`media:${assetId}:${expires}`, signature);
+  const normalizedKind = kind.trim();
+  return verifyHmacSignature(`media:${assetId}:${normalizedKind}:${expires}`, signature);
 }

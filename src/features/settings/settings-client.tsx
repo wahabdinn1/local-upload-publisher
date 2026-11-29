@@ -16,12 +16,6 @@ import {
 } from "@/components/ui/select";
 import { formatJakartaDateTime } from "@/lib/time";
 
-const FB_OVER_90S_LABELS: Record<string, string> = {
-  FALLBACK_PAGE_VIDEO: "Auto-fallback to Page Video (/{page-id}/videos)",
-  PROMPT: "Ask in Batch Compose",
-  TRIM_TO_90S: "Prepare ≤ 90s trimmed derivative",
-};
-
 const YOUTUBE_CATEGORY_LABELS: Record<string, string> = {
   "27": "Education",
   "22": "People & Blogs",
@@ -145,10 +139,7 @@ export function SettingsClient({
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          defaultTimezone: settings.defaultTimezone,
           defaultYoutubeCategoryId: settings.defaultYoutubeCategoryId,
-          defaultYoutubeLanguage: settings.defaultYoutubeLanguage,
-          facebookOver90sDefaultBehavior: settings.facebookOver90sDefaultBehavior,
           enableInstagramTunnel: settings.enableInstagramTunnel,
           enableAutoImportWatcher: settings.enableAutoImportWatcher,
           publicMediaBaseUrl: settings.publicMediaBaseUrl,
@@ -334,75 +325,34 @@ export function SettingsClient({
             <h2 className="text-sm font-bold text-main-foreground">Publishing defaults</h2>
           </div>
           <div className="p-5 space-y-5">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="min-w-0 space-y-1.5">
-                <Label htmlFor="settings-timezone" className="text-xs font-bold">
-                  Default timezone
-                </Label>
-                <Input
-                  id="settings-timezone"
-                  value={settings.defaultTimezone}
-                  onChange={(e) =>
-                    setSettings({ ...settings, defaultTimezone: e.target.value })
-                  }
-                />
-              </div>
-              <div className="min-w-0 space-y-1.5">
-                <Label htmlFor="settings-yt-category" className="text-xs font-bold">
-                  YouTube default category
-                </Label>
-                <Select
-                  items={YOUTUBE_CATEGORY_LABELS}
-                  value={settings.defaultYoutubeCategoryId}
-                  onValueChange={(v) => {
-                    if (v) {
-                      setSettings({
-                        ...settings,
-                        defaultYoutubeCategoryId: v,
-                      });
-                    }
-                  }}
-                >
-                  <SelectTrigger
-                    id="settings-yt-category"
-                    className="bg-secondary-background text-foreground text-xs"
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {Object.entries(YOUTUBE_CATEGORY_LABELS).map(([id, label]) => (
-                      <SelectItem key={id} value={id}>
-                        {label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="settings-fb-over90" className="text-xs font-bold">
-                Default Facebook behavior for videos &gt; 90 seconds
+            <div className="min-w-0 space-y-1.5">
+              <Label htmlFor="settings-yt-category" className="text-xs font-bold">
+                YouTube default category
               </Label>
               <Select
-                items={FB_OVER_90S_LABELS}
-                value={settings.facebookOver90sDefaultBehavior}
+                items={YOUTUBE_CATEGORY_LABELS}
+                value={settings.defaultYoutubeCategoryId}
                 onValueChange={(v) => {
-                  if (v) setSettings({ ...settings, facebookOver90sDefaultBehavior: v });
+                  if (v) {
+                    setSettings({
+                      ...settings,
+                      defaultYoutubeCategoryId: v,
+                    });
+                  }
                 }}
               >
                 <SelectTrigger
-                  id="settings-fb-over90"
+                  id="settings-yt-category"
                   className="bg-secondary-background text-foreground text-xs"
                 >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="FALLBACK_PAGE_VIDEO">
-                    Auto-fallback to Page Video (/{`{page-id}`}/videos)
-                  </SelectItem>
-                  <SelectItem value="PROMPT">Ask in Batch Compose</SelectItem>
-                  <SelectItem value="TRIM_TO_90S">Prepare ≤ 90s trimmed derivative</SelectItem>
+                  {Object.entries(YOUTUBE_CATEGORY_LABELS).map(([id, label]) => (
+                    <SelectItem key={id} value={id}>
+                      {label}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>

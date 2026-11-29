@@ -4,7 +4,7 @@ import { z } from "zod";
 import { requireApiAuth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { PLATFORMS } from "@/server/platforms/types";
-import { validateForPlatform } from "@/server/publishing/validation";
+import { resolveQueuedJobStatus, validateForPlatform } from "@/server/publishing/validation";
 
 const jobItemSchema = z.object({
   videoId: z.string().min(1),
@@ -32,6 +32,9 @@ export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const status = searchParams.get("status");
   const platform = searchParams.get("platform");
+  const rawLimit = Number(searchParams.get("limit"));
+  const take =
+    Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 500) : 200;
 
   const jobs = await prisma.publishJob.findMany({
     where: {
@@ -39,6 +42,7 @@ export async function GET(request: Request) {
       ...(platform ? { platform } : {}),
     },
     orderBy: { scheduledAtUtc: "asc" },
+    take,
     include: {
       video: {
         select: {
@@ -78,112 +82,144 @@ export async function POST(request: Request) {
   }
 
   const videoIds = Array.from(new Set(parsed.data.jobs.map((j) => j.videoId)));
-  const [videos, existingPublished] = await Promise.all([
-    prisma.video.findMany({
-      where: { id: { in: videoIds } },
-    }),
-    prisma.publishJob.findMany({
-      where: {
-        videoId: { in: videoIds },
-        status: { in: ["PUBLISHED", "PLATFORM_SCHEDULED"] },
-      },
-      select: { videoId: true, platform: true, status: true },
-    }),
-  ]);
-  const videoMap = new Map(videos.map((v) => [v.id, v]));
-  const publishedKeySet = new Set(
-    existingPublished.map((j) => `${j.videoId}:${j.platform}`)
-  );
+  const batchId = parsed.data.jobs.length > 1 ? crypto.randomUUID() : null;
+  const nowMs = Date.now();
 
-  const validationErrors: Array<{ index: number; platform: string; message: string }> = [];
+  const txResult = await prisma.$transaction(async (tx) => {
+    const [videos, existingActiveOrPublished] = await Promise.all([
+      tx.video.findMany({
+        where: { id: { in: videoIds } },
+      }),
+      tx.publishJob.findMany({
+        where: {
+          videoId: { in: videoIds },
+          status: {
+            in: [
+              "PUBLISHED",
+              "PLATFORM_SCHEDULED",
+              "SCHEDULED",
+              "READY",
+              "PROCESSING",
+              "RETRY_WAIT",
+            ],
+          },
+        },
+        select: { videoId: true, platform: true, status: true },
+      }),
+    ]);
+    const videoMap = new Map(videos.map((v) => [v.id, v]));
+    const existingKeyStatus = new Map(
+      existingActiveOrPublished.map((j) => [`${j.videoId}:${j.platform}`, j.status])
+    );
+    const seenInBatch = new Set<string>();
 
-  for (let i = 0; i < parsed.data.jobs.length; i++) {
-    const item = parsed.data.jobs[i];
-    const video = videoMap.get(item.videoId);
-    if (!video) {
-      validationErrors.push({
-        index: i,
+    const validationErrors: Array<{ index: number; platform: string; message: string }> = [];
+
+    for (let i = 0; i < parsed.data.jobs.length; i++) {
+      const item = parsed.data.jobs[i];
+      const video = videoMap.get(item.videoId);
+      if (!video) {
+        validationErrors.push({
+          index: i,
+          platform: item.platform,
+          message: "Video not found.",
+        });
+        continue;
+      }
+
+      const pairKey = `${item.videoId}:${item.platform}`;
+      const existingStatus = existingKeyStatus.get(pairKey);
+      if (existingStatus) {
+        validationErrors.push({
+          index: i,
+          platform: item.platform,
+          message:
+            existingStatus === "PUBLISHED" || existingStatus === "PLATFORM_SCHEDULED"
+              ? `${video.sourceProjectSlug ?? video.originalName}: Already published or platform-scheduled on ${item.platform}.`
+              : `${video.sourceProjectSlug ?? video.originalName}: Already queued (${existingStatus}) on ${item.platform}.`,
+        });
+        continue;
+      }
+
+      if (seenInBatch.has(pairKey)) {
+        validationErrors.push({
+          index: i,
+          platform: item.platform,
+          message: `${video.sourceProjectSlug ?? video.originalName}: Duplicate ${item.platform} job in the same batch.`,
+        });
+        continue;
+      }
+      seenInBatch.add(pairKey);
+
+      const issues = validateForPlatform({
         platform: item.platform,
-        message: "Video not found.",
+        durationMs: video.durationMs,
+        width: video.width,
+        height: video.height,
+        title: item.title,
+        caption: item.caption,
+        attributionText: item.attributionText,
+        scheduledAt: new Date(item.scheduledAtUtc),
+        platformOptions: item.platformOptions,
       });
-      continue;
+
+      for (const err of issues.filter((x) => x.level === "error")) {
+        validationErrors.push({
+          index: i,
+          platform: item.platform,
+          message: `${video.sourceProjectSlug ?? video.originalName}: ${err.message}`,
+        });
+      }
     }
 
-    if (publishedKeySet.has(`${item.videoId}:${item.platform}`)) {
-      validationErrors.push({
-        index: i,
-        platform: item.platform,
-        message: `${video.sourceProjectSlug ?? video.originalName}: Already published or platform-scheduled on ${item.platform}.`,
-      });
-      continue;
+    if (validationErrors.length > 0) {
+      return { ok: false as const, validationErrors };
     }
 
-    const issues = validateForPlatform({
-      platform: item.platform,
-      durationMs: video.durationMs,
-      width: video.width,
-      height: video.height,
-      title: item.title,
-      caption: item.caption,
-      attributionText: item.attributionText,
-      scheduledAt: new Date(item.scheduledAtUtc),
-      platformOptions: item.platformOptions,
-    });
-
-    for (const err of issues.filter((x) => x.level === "error")) {
-      validationErrors.push({
-        index: i,
+    const created = [];
+    for (const item of parsed.data.jobs) {
+      const scheduledAt = new Date(item.scheduledAtUtc);
+      const initialStatus = resolveQueuedJobStatus({
         platform: item.platform,
-        message: `${video.sourceProjectSlug ?? video.originalName}: ${err.message}`,
+        accountId: item.accountId,
+        scheduledAt,
+        nowMs,
       });
-    }
-  }
 
-  if (validationErrors.length > 0) {
+      created.push(
+        await tx.publishJob.create({
+          data: {
+            batchId,
+            videoId: item.videoId,
+            accountId: item.accountId ?? null,
+            platform: item.platform,
+            title: item.title ?? null,
+            caption: item.caption,
+            hashtags: item.hashtags ?? null,
+            attributionText: item.attributionText ?? null,
+            pinnedComment: item.pinnedComment ?? null,
+            privacy: item.privacy,
+            platformOptionsJson: JSON.stringify(item.platformOptions),
+            scheduledAtUtc: scheduledAt,
+            timezone: item.timezone,
+            status: initialStatus,
+          },
+        })
+      );
+    }
+
+    return { ok: true as const, created };
+  });
+
+  if (!txResult.ok) {
     return NextResponse.json(
-      { error: "Platform validation failed.", validationErrors },
+      { error: "Platform validation failed.", validationErrors: txResult.validationErrors },
       { status: 422 }
     );
   }
 
-  const batchId = parsed.data.jobs.length > 1 ? crypto.randomUUID() : null;
-  const nowMs = Date.now();
-  const created = await prisma.$transaction(
-    parsed.data.jobs.map((item) => {
-      const scheduledMs = new Date(item.scheduledAtUtc).getTime();
-      const leadMs = scheduledMs - nowMs;
-      // YouTube supports native publishAt for any slot; Facebook supports native scheduled_publish_time >= 10m ahead or immediate publish
-      const fbCanRunImmediately =
-        item.platform === "FACEBOOK" &&
-        Boolean(item.accountId) &&
-        (leadMs <= 2 * 60 * 1000 || leadMs >= 10 * 60 * 1000);
-      const initialStatus =
-        item.platform === "TIKTOK"
-          ? "ACTION_REQUIRED"
-          : (item.platform === "YOUTUBE" && item.accountId) || fbCanRunImmediately
-            ? "READY"
-            : "SCHEDULED";
-
-      return prisma.publishJob.create({
-        data: {
-          batchId,
-          videoId: item.videoId,
-          accountId: item.accountId ?? null,
-          platform: item.platform,
-          title: item.title ?? null,
-          caption: item.caption,
-          hashtags: item.hashtags ?? null,
-          attributionText: item.attributionText ?? null,
-          pinnedComment: item.pinnedComment ?? null,
-          privacy: item.privacy,
-          platformOptionsJson: JSON.stringify(item.platformOptions),
-          scheduledAtUtc: new Date(item.scheduledAtUtc),
-          timezone: item.timezone,
-          status: initialStatus,
-        },
-      });
-    })
+  return NextResponse.json(
+    { batchId, count: txResult.created.length, jobs: txResult.created },
+    { status: 201 }
   );
-
-  return NextResponse.json({ batchId, count: created.length, jobs: created }, { status: 201 });
 }

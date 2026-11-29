@@ -10,11 +10,22 @@ const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 // Simple in-memory login rate limiter (local single-user protection)
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const MAX_RATE_LIMIT_KEYS = 256;
+const DISALLOWED_PROD_PASSWORDS = new Set(["hubz-local-dev", "change-this-local-password"]);
 
 export function checkLoginRateLimit(key: string): boolean {
   const now = Date.now();
+  for (const [existingKey, existingEntry] of loginAttempts.entries()) {
+    if (existingEntry.resetAt < now) {
+      loginAttempts.delete(existingKey);
+    }
+  }
+  if (loginAttempts.size >= MAX_RATE_LIMIT_KEYS && !loginAttempts.has(key)) {
+    const oldestKey = loginAttempts.keys().next().value;
+    if (oldestKey !== undefined) loginAttempts.delete(oldestKey);
+  }
   const entry = loginAttempts.get(key);
-  if (!entry || entry.resetAt < now) {
+  if (!entry) {
     loginAttempts.set(key, { count: 1, resetAt: now + 60_000 });
     return true;
   }
@@ -23,8 +34,16 @@ export function checkLoginRateLimit(key: string): boolean {
   return true;
 }
 
+export function resetLoginRateLimitForTests(): void {
+  loginAttempts.clear();
+}
+
 export function verifyLocalPassword(candidate: string): boolean {
-  const expected = getEnv().APP_ACCESS_PASSWORD;
+  const env = getEnv();
+  const expected = env.APP_ACCESS_PASSWORD;
+  if (env.NODE_ENV === "production" && DISALLOWED_PROD_PASSWORDS.has(expected)) {
+    throw new Error("APP_ACCESS_PASSWORD must be changed from the default value in production.");
+  }
   const a = crypto.createHash("sha256").update(candidate).digest();
   const b = crypto.createHash("sha256").update(expected).digest();
   return crypto.timingSafeEqual(a, b);

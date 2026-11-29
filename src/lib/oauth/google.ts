@@ -1,7 +1,16 @@
-import crypto from "node:crypto";
-import { createHmacSignature, decryptSecret, encryptSecret, verifyHmacSignature } from "@/lib/crypto";
+import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { getEnv } from "@/lib/env";
+import { fetchWithTimeout } from "@/lib/http";
 import { prisma } from "@/lib/prisma";
+import { safeJsonParse } from "@/lib/utils";
+import {
+  createSignedOAuthState,
+  type OAuthFlowMode,
+  readSignedOAuthMode,
+  verifySignedOAuthState,
+} from "./shared";
+
+export type { OAuthFlowMode };
 
 export const GOOGLE_OAUTH_STATE_COOKIE = "hubz_google_oauth_state";
 
@@ -23,65 +32,29 @@ export function isGoogleOAuthConfigured(): boolean {
   return Boolean(env.GOOGLE_CLIENT_ID.trim() && env.GOOGLE_CLIENT_SECRET.trim());
 }
 
-export type OAuthFlowMode = "redirect" | "popup";
-
-export function createOAuthStatePayload(mode: OAuthFlowMode = "redirect"): {
-  state: string;
-  codeVerifier: string;
-  codeChallenge: string;
-  cookieValue: string;
-} {
-  const state = crypto.randomBytes(24).toString("base64url");
-  const codeVerifier = crypto.randomBytes(32).toString("base64url");
-  const codeChallenge = crypto
-    .createHash("sha256")
-    .update(codeVerifier)
-    .digest("base64url");
-  const issuedAt = Math.floor(Date.now() / 1000);
-  const raw = `${state}.${codeVerifier}.${issuedAt}.${mode}`;
-  const sig = createHmacSignature(`google-oauth:${raw}`);
-  return {
-    state,
-    codeVerifier,
-    codeChallenge,
-    cookieValue: `${raw}.${sig}`,
-  };
+export function createOAuthStatePayload(mode: OAuthFlowMode = "redirect") {
+  return createSignedOAuthState({
+    namespace: "google-oauth",
+    mode,
+    pkce: { verifierBytes: 32, challengeEncoding: "base64url" },
+  });
 }
 
 export function readOAuthModeFromCookie(cookieValue: string | undefined): OAuthFlowMode {
-  if (!cookieValue) return "redirect";
-  const parts = cookieValue.split(".");
-  return parts.length === 5 && parts[3] === "popup" ? "popup" : "redirect";
+  return readSignedOAuthMode(cookieValue, true);
 }
 
 export function verifyOAuthStateCookie(
   cookieValue: string | undefined,
   returnedState: string | null
-): { ok: true; codeVerifier: string; mode: OAuthFlowMode } | { ok: false; reason: string } {
-  if (!cookieValue || !returnedState) {
-    return { ok: false, reason: "Missing OAuth state parameter or session cookie." };
-  }
-  const parts = cookieValue.split(".");
-  if (parts.length !== 5) {
-    return { ok: false, reason: "Malformed OAuth state cookie." };
-  }
-  const [expectedState, codeVerifier, issuedAtRaw, modeRaw, sig] = parts;
-  const mode: OAuthFlowMode = modeRaw === "popup" ? "popup" : "redirect";
-  const raw = `${expectedState}.${codeVerifier}.${issuedAtRaw}.${modeRaw}`;
-  if (!verifyHmacSignature(`google-oauth:${raw}`, sig)) {
-    return { ok: false, reason: "Invalid OAuth state signature." };
-  }
-  const issuedAt = Number(issuedAtRaw);
-  const ageSec = Math.floor(Date.now() / 1000) - issuedAt;
-  if (!Number.isFinite(issuedAt) || ageSec < 0 || ageSec > 600) {
-    return { ok: false, reason: "OAuth state expired (10 minute limit). Please try again." };
-  }
-  const a = Buffer.from(expectedState);
-  const b = Buffer.from(returnedState);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return { ok: false, reason: "OAuth state mismatch (possible CSRF)." };
-  }
-  return { ok: true, codeVerifier, mode };
+) {
+  return verifySignedOAuthState({
+    namespace: "google-oauth",
+    providerLabel: "Google",
+    cookieValue,
+    returnedState,
+    hasPkce: true,
+  });
 }
 
 export function buildGoogleAuthorizeUrl(opts: {
@@ -134,7 +107,7 @@ export async function exchangeGoogleAuthCode(
     redirect_uri: env.GOOGLE_REDIRECT_URI,
   });
 
-  const res = await fetch(GOOGLE_TOKEN_URL, {
+  const res = await fetchWithTimeout(GOOGLE_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: body.toString(),
@@ -159,7 +132,7 @@ export type YouTubeChannelProfile = {
 export async function fetchAuthenticatedYouTubeChannel(
   accessToken: string
 ): Promise<YouTubeChannelProfile> {
-  const res = await fetch(YOUTUBE_CHANNELS_URL, {
+  const res = await fetchWithTimeout(YOUTUBE_CHANNELS_URL, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   const data = (await res.json().catch(() => ({}))) as {
@@ -266,9 +239,7 @@ export async function getValidGoogleAccessToken(accountId: string): Promise<{
   }
 
   const scopes = account.scopes.split(/\s+/).filter(Boolean);
-  const capabilities = account.capabilitiesJson
-    ? (JSON.parse(account.capabilitiesJson) as Record<string, unknown>)
-    : {};
+  const capabilities = safeJsonParse<Record<string, unknown>>(account.capabilitiesJson) ?? {};
 
   const nowPlusBuffer = Date.now() + 2 * 60 * 1000;
   if (account.expiresAt && account.expiresAt.getTime() > nowPlusBuffer) {
@@ -298,7 +269,7 @@ export async function getValidGoogleAccessToken(accountId: string): Promise<{
     grant_type: "refresh_token",
   });
 
-  const res = await fetch(GOOGLE_TOKEN_URL, {
+  const res = await fetchWithTimeout(GOOGLE_TOKEN_URL, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: body.toString(),
@@ -344,7 +315,7 @@ export async function revokeGoogleTokenBestEffort(tokenCiphertext: string | null
   if (!tokenCiphertext) return;
   try {
     const token = decryptSecret(tokenCiphertext);
-    await fetch(`${GOOGLE_REVOKE_URL}?token=${encodeURIComponent(token)}`, {
+    await fetchWithTimeout(`${GOOGLE_REVOKE_URL}?token=${encodeURIComponent(token)}`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
     });

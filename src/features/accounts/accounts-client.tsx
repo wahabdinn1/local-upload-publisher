@@ -47,6 +47,8 @@ export type AccountSummary = {
   canSetCustomThumbnails: boolean;
   canCreateContent?: boolean;
   linkedPageName?: string | null;
+  followerCount?: number | null;
+  videoCount?: number | null;
 };
 
 export type ProviderSpec = {
@@ -64,6 +66,7 @@ const PLATFORM_FILTERS = [
   { id: "YOUTUBE", label: "YouTube" },
   { id: "FACEBOOK", label: "Facebook" },
   { id: "INSTAGRAM", label: "Instagram" },
+  { id: "TIKTOK", label: "TikTok" },
 ] as const;
 
 export function AccountsClient({
@@ -94,7 +97,12 @@ export function AccountsClient({
         a.scopes.includes("pages_manage_engagement")
     )
   );
-  const [connectingProvider, setConnectingProvider] = useState<"youtube" | "meta" | null>(null);
+  const [includeTikTokPublishScope, setIncludeTikTokPublishScope] = useState(true);
+  const [includeTikTokProfileStatsScopes, setIncludeTikTokProfileStatsScopes] = useState(true);
+  const [includeTikTokVideoListScope, setIncludeTikTokVideoListScope] = useState(true);
+  const [connectingProvider, setConnectingProvider] = useState<
+    "youtube" | "meta" | "tiktok" | null
+  >(null);
   const [liveBanner, setLiveBanner] = useState<{
     connected?: string;
     channel?: string;
@@ -144,7 +152,7 @@ export function AccountsClient({
       if (
         !data ||
         data.type !== "hubz-oauth-complete" ||
-        (data.platform !== "youtube" && data.platform !== "meta")
+        (data.platform !== "youtube" && data.platform !== "meta" && data.platform !== "tiktok")
       ) {
         return;
       }
@@ -162,9 +170,13 @@ export function AccountsClient({
             ? data.channel
               ? `Connected Meta accounts: ${data.channel}.`
               : "Connected Facebook & Instagram accounts."
-            : data.channel
-              ? `Connected YouTube channel "${data.channel}".`
-              : "YouTube channel connected."
+            : data.platform === "tiktok"
+              ? data.channel
+                ? `Connected TikTok account "${data.channel}".`
+                : "TikTok account connected."
+              : data.channel
+                ? `Connected YouTube channel "${data.channel}".`
+                : "YouTube channel connected."
         );
         router.refresh();
       } else {
@@ -172,7 +184,9 @@ export function AccountsClient({
           data.error ||
           (data.platform === "meta"
             ? "Failed to connect Meta accounts."
-            : "Failed to connect YouTube channel.");
+            : data.platform === "tiktok"
+              ? "Failed to connect TikTok account."
+              : "Failed to connect YouTube channel.");
         setLiveBanner({ error: msg });
         toast.error(msg);
       }
@@ -187,17 +201,27 @@ export function AccountsClient({
     };
   }, [router]);
 
-  function openOAuthPopup(provider: "youtube" | "meta") {
+  function openOAuthPopup(provider: "youtube" | "meta" | "tiktok") {
     const metaQuery = `business=${includeMetaBusinessScope ? "1" : "0"}&insights=${includeMetaInsightsScope ? "1" : "0"}&comments=${includeMetaCommentsScope ? "1" : "0"}`;
+    const tiktokQuery = `publish=${includeTikTokPublishScope ? "1" : "0"}&profile=${includeTikTokProfileStatsScopes ? "1" : "0"}&videoList=${includeTikTokVideoListScope ? "1" : "0"}`;
     const popupUrl =
       provider === "youtube"
         ? `/api/oauth/google/start?captions=${includeCaptionsScope ? "1" : "0"}&mode=popup`
-        : `/api/oauth/meta/start?${metaQuery}&mode=popup`;
+        : provider === "tiktok"
+          ? `/api/oauth/tiktok/start?${tiktokQuery}&mode=popup`
+          : `/api/oauth/meta/start?${metaQuery}&mode=popup`;
     const fallbackPath =
       provider === "youtube"
         ? `/api/oauth/google/start?captions=${includeCaptionsScope ? "1" : "0"}`
-        : `/api/oauth/meta/start?${metaQuery}`;
-    const windowName = provider === "youtube" ? "hubz_google_oauth" : "hubz_meta_oauth";
+        : provider === "tiktok"
+          ? `/api/oauth/tiktok/start?${tiktokQuery}`
+          : `/api/oauth/meta/start?${metaQuery}`;
+    const windowName =
+      provider === "youtube"
+        ? "hubz_google_oauth"
+        : provider === "tiktok"
+          ? "hubz_tiktok_oauth"
+          : "hubz_meta_oauth";
 
     const width = 540;
     const height = 680;
@@ -264,13 +288,13 @@ export function AccountsClient({
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-wrap items-end justify-between gap-4">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div className="space-y-1">
           <h1 className="text-3xl font-bold tracking-tight text-foreground md:text-4xl">
             Connected accounts
           </h1>
           <p className="text-sm text-muted-foreground">
-            Active channels (tokens encrypted at rest with AES-256-GCM) and OAuth provider setup.
+            Manage connected social channels and OAuth permissions (tokens are encrypted locally).
           </p>
         </div>
 
@@ -279,7 +303,7 @@ export function AccountsClient({
           <div
             role="tablist"
             aria-label="Filter connected channels by platform"
-            className="inline-flex max-w-full overflow-x-auto rounded-base border-2 border-border bg-secondary-background p-1 gap-1 shadow-shadow"
+            className="inline-flex max-w-full flex-wrap rounded-base border-2 border-border bg-secondary-background p-1 gap-1 shadow-shadow"
           >
             {PLATFORM_FILTERS.map((f) => {
               const active = platformFilter === f.id;
@@ -335,6 +359,20 @@ export function AccountsClient({
         </div>
       )}
 
+      {activeBanner.connected === "tiktok" && (
+        <div
+          role="status"
+          className="pill-success flex items-center gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
+        >
+          <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
+          <span>
+            TikTok account{" "}
+            {activeBanner.channel ? `"${activeBanner.channel}" ` : ""}
+            connected and encrypted in SQLite. Ready for Inbox Draft uploads (video.upload).
+          </span>
+        </div>
+      )}
+
       {activeBanner.error && (
         <div
           role="alert"
@@ -368,27 +406,27 @@ export function AccountsClient({
               </p>
               <p className="text-xs text-muted-foreground">
                 {accounts.length === 0
-                  ? "Connect YouTube or Meta (Facebook & Instagram) below to start live publishing."
+                  ? "Connect YouTube, Meta (Facebook & Instagram), or TikTok below to start live publishing."
                   : "Switch back to All or connect this platform in Integrations below."}
               </p>
             </div>
           ) : (
             <Table className="border-0">
               <TableHeader>
-                <TableRow className="bg-main text-main-foreground hover:bg-main">
-                  <TableHead className="font-heading font-bold text-main-foreground">
+                <TableRow className="table-head-wash">
+                  <TableHead className="font-heading font-bold text-foreground">
                     Platform
                   </TableHead>
-                  <TableHead className="font-heading font-bold text-main-foreground">
+                  <TableHead className="font-heading font-bold text-foreground">
                     Channel / Page
                   </TableHead>
-                  <TableHead className="font-heading font-bold text-main-foreground">
+                  <TableHead className="font-heading font-bold text-foreground">
                     Capabilities
                   </TableHead>
-                  <TableHead className="font-heading font-bold text-main-foreground">
+                  <TableHead className="font-heading font-bold text-foreground">
                     Status
                   </TableHead>
-                  <TableHead className="text-right font-heading font-bold text-main-foreground">
+                  <TableHead className="text-right font-heading font-bold text-foreground">
                     Actions
                   </TableHead>
                 </TableRow>
@@ -397,7 +435,11 @@ export function AccountsClient({
                 {filteredAccounts.map((acc) => {
                   const isYouTube = acc.platform === "YOUTUBE";
                   const hasCaptionsScope = acc.scopes.includes("youtube.force-ssl");
-                  const providerKey = isYouTube ? "youtube" : "meta";
+                  const providerKey = isYouTube
+                    ? "youtube"
+                    : acc.platform === "TIKTOK"
+                      ? "tiktok"
+                      : "meta";
                   const providerConfigured = providers.find((p) => p.id === providerKey)?.configured;
 
                   return (
@@ -406,20 +448,51 @@ export function AccountsClient({
                         <PlatformBadge platform={acc.platform} />
                       </TableCell>
                       <TableCell className="py-3">
-                        <div className="min-w-0">
+                        <div className="min-w-0 space-y-0.5">
                           <div className="font-bold text-foreground truncate max-w-[260px]">
                             {acc.displayName}
                           </div>
-                          <div className="font-mono text-xs text-muted-foreground truncate max-w-[260px]">
-                            {acc.customUrl || acc.platformAccountId}
-                          </div>
+                          {(() => {
+                            const subtitle = acc.customUrl
+                              ? acc.customUrl.toLowerCase() === acc.displayName.toLowerCase()
+                                ? null
+                                : acc.customUrl
+                              : acc.platform === "FACEBOOK" && acc.platformAccountId.length > 8
+                                ? `Page ID …${acc.platformAccountId.slice(-6)}`
+                                : acc.platform === "TIKTOK" && acc.platformAccountId.length > 16
+                                  ? `Account …${acc.platformAccountId.slice(-8)}`
+                                  : acc.platformAccountId;
+                            return subtitle ? (
+                              <div
+                                className="font-mono text-xs text-muted-foreground truncate max-w-[260px]"
+                                title={acc.customUrl || acc.platformAccountId}
+                              >
+                                {subtitle}
+                              </div>
+                            ) : null;
+                          })()}
+                          {acc.platform === "TIKTOK" &&
+                            (acc.followerCount != null || acc.videoCount != null) && (
+                              <div className="tabular-num text-xs text-muted-foreground">
+                                {[
+                                  acc.followerCount != null
+                                    ? `${acc.followerCount} ${acc.followerCount === 1 ? "follower" : "followers"}`
+                                    : null,
+                                  acc.videoCount != null
+                                    ? `${acc.videoCount} ${acc.videoCount === 1 ? "video" : "videos"}`
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(", ")}
+                              </div>
+                            )}
                         </div>
                       </TableCell>
                       <TableCell className="py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
                           {isYouTube && hasCaptionsScope && (
                             <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold">
-                              SRT scope
+                              Captions OK
                             </span>
                           )}
                           {isYouTube && acc.canSetCustomThumbnails && (
@@ -428,8 +501,11 @@ export function AccountsClient({
                             </span>
                           )}
                           {acc.platform === "FACEBOOK" && acc.canCreateContent && (
-                            <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold">
-                              CREATE_CONTENT
+                            <span
+                              title="Page CREATE_CONTENT task granted"
+                              className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold"
+                            >
+                              Publishing OK
                             </span>
                           )}
                           {acc.platform === "FACEBOOK" &&
@@ -453,6 +529,27 @@ export function AccountsClient({
                             acc.scopes.includes("instagram_manage_comments") && (
                               <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold">
                                 Comments OK
+                              </span>
+                            )}
+                          {acc.platform === "TIKTOK" &&
+                            (acc.scopes.includes("video.publish") &&
+                            acc.scopes.includes("video.upload") ? (
+                              <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold">
+                                Direct Post &amp; Drafts
+                              </span>
+                            ) : acc.scopes.includes("video.publish") ? (
+                              <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold">
+                                Direct Post
+                              </span>
+                            ) : acc.scopes.includes("video.upload") ? (
+                              <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold">
+                                Inbox Drafts
+                              </span>
+                            ) : null)}
+                          {acc.platform === "TIKTOK" &&
+                            acc.scopes.includes("video.list") && (
+                              <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold">
+                                Analytics OK
                               </span>
                             )}
                         </div>
@@ -525,10 +622,10 @@ export function AccountsClient({
                 ? "Reauth required"
                 : connectedCount > 0
                   ? `${connectedCount} connected`
-                  : provider.id === "tiktok"
-                    ? "Assisted ready"
-                    : provider.configured
-                      ? "Ready to connect"
+                  : provider.configured
+                    ? "Ready to connect"
+                    : provider.id === "tiktok"
+                      ? "Assisted ready"
                       : "Env missing";
             const statusClass =
               hasReauth
@@ -555,12 +652,14 @@ export function AccountsClient({
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    {provider.id !== "tiktok" && provider.configured && (
+                    {provider.configured && (
                       <Button
                         type="button"
                         size="sm"
                         variant={connectedCount > 0 ? "neutral" : "default"}
-                        onClick={() => openOAuthPopup(provider.id as "youtube" | "meta")}
+                        onClick={() =>
+                          openOAuthPopup(provider.id as "youtube" | "meta" | "tiktok")
+                        }
                         disabled={connectingProvider !== null}
                         className="cursor-pointer font-bold"
                       >
@@ -569,14 +668,20 @@ export function AccountsClient({
                           {connectingProvider === provider.id
                             ? provider.id === "youtube"
                               ? "Waiting for Google sign-in…"
-                              : "Waiting for Meta sign-in…"
+                              : provider.id === "tiktok"
+                                ? "Waiting for TikTok sign-in…"
+                                : "Waiting for Meta sign-in…"
                             : provider.id === "youtube"
                               ? connectedCount > 0
                                 ? "Connect another channel"
                                 : "Connect YouTube"
-                              : connectedCount > 0
-                                ? "Sync / Reconnect Meta"
-                                : "Connect Facebook & Instagram"}
+                              : provider.id === "tiktok"
+                                ? connectedCount > 0
+                                  ? "Reconnect TikTok"
+                                  : "Connect TikTok"
+                                : connectedCount > 0
+                                  ? "Sync / Reconnect Meta"
+                                  : "Connect Facebook & Instagram"}
                         </span>
                       </Button>
                     )}
@@ -602,14 +707,17 @@ export function AccountsClient({
                 {/* Inline scope toggle or missing .env helper */}
                 {provider.id === "youtube" && (
                   provider.configured ? (
-                    <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                    <label
+                      title="Requests youtube.force-ssl scope"
+                      className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                    >
                       <Checkbox
                         checked={includeCaptionsScope}
                         onCheckedChange={(v) => setIncludeCaptionsScope(Boolean(v))}
                       />
                       <span>
-                        <strong className="text-foreground">Include .srt subtitle scope</strong>{" "}
-                        (<code className="font-mono">youtube.force-ssl</code> for automatic captions)
+                        <strong className="text-foreground">Automatic .srt captions:</strong> upload
+                        subtitle files with YouTube Shorts
                       </span>
                     </label>
                   ) : (
@@ -637,35 +745,43 @@ export function AccountsClient({
                 {provider.id === "meta" && (
                   provider.configured ? (
                     <div className="space-y-2">
-                      <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                      <label
+                        title="Requests business_management scope"
+                        className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                      >
                         <Checkbox
                           checked={includeMetaBusinessScope}
                           onCheckedChange={(v) => setIncludeMetaBusinessScope(Boolean(v))}
                         />
                         <span>
-                          <strong className="text-foreground">Include Business Portfolio scope</strong>{" "}
-                          (<code className="font-mono">business_management</code> for Pages in Meta Business Suite)
+                          <strong className="text-foreground">Business Portfolio pages:</strong>{" "}
+                          include Pages managed in Meta Business Suite
                         </span>
                       </label>
-                      <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                      <label
+                        title="Requests instagram_manage_insights scope"
+                        className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                      >
                         <Checkbox
                           checked={includeMetaInsightsScope}
                           onCheckedChange={(v) => setIncludeMetaInsightsScope(Boolean(v))}
                         />
                         <span>
-                          <strong className="text-foreground">Include Instagram Insights scope</strong>{" "}
-                          (<code className="font-mono">instagram_manage_insights</code> for Reel views, reach &amp; saves; add it in Meta App Use Case first)
+                          <strong className="text-foreground">Instagram Reel analytics:</strong>{" "}
+                          sync views, reach, and saves
                         </span>
                       </label>
-                      <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                      <label
+                        title="Requests pages_manage_engagement and instagram_manage_comments scopes"
+                        className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                      >
                         <Checkbox
                           checked={includeMetaCommentsScope}
                           onCheckedChange={(v) => setIncludeMetaCommentsScope(Boolean(v))}
                         />
                         <span>
-                          <strong className="text-foreground">Include auto-comment scopes</strong>{" "}
-                          (<code className="font-mono">pages_manage_engagement</code>,{" "}
-                          <code className="font-mono">instagram_manage_comments</code> for posting first comments automatically; add both in Meta App Use Case first)
+                          <strong className="text-foreground">Auto-post first comment:</strong>{" "}
+                          publish pinned comments on Facebook &amp; Instagram
                         </span>
                       </label>
                     </div>
@@ -689,6 +805,103 @@ export function AccountsClient({
                       </Button>
                     </div>
                   )
+                )}
+
+                {provider.id === "tiktok" && (
+                  <div className="space-y-2">
+                    {provider.configured && (
+                      <div className="space-y-2">
+                        <label
+                          title="Requests video.publish scope"
+                          className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                        >
+                          <Checkbox
+                            checked={includeTikTokPublishScope}
+                            onCheckedChange={(v) => setIncludeTikTokPublishScope(Boolean(v))}
+                          />
+                          <span>
+                            <strong className="text-foreground">Direct Post:</strong> publish
+                            directly with caption (Private in Sandbox until approved)
+                          </span>
+                        </label>
+                        <label
+                          title="Requests user.info.profile and user.info.stats scopes"
+                          className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                        >
+                          <Checkbox
+                            checked={includeTikTokProfileStatsScopes}
+                            onCheckedChange={(v) =>
+                              setIncludeTikTokProfileStatsScopes(Boolean(v))
+                            }
+                          />
+                          <span>
+                            <strong className="text-foreground">Profile &amp; follower stats:</strong>{" "}
+                            display @username, followers, and video counts
+                          </span>
+                        </label>
+                        <label
+                          title="Requests video.list scope"
+                          className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
+                        >
+                          <Checkbox
+                            checked={includeTikTokVideoListScope}
+                            onCheckedChange={(v) => setIncludeTikTokVideoListScope(Boolean(v))}
+                          />
+                          <span>
+                            <strong className="text-foreground">Video analytics sync:</strong>{" "}
+                            pull TikTok views, likes, comments, and shares
+                          </span>
+                        </label>
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <p className="text-muted-foreground">
+                        {provider.configured ? (
+                          <>
+                            OAuth ready (<code className="font-mono">user.info.basic</code>
+                            {includeTikTokProfileStatsScopes ? (
+                              <>
+                                , <code className="font-mono">user.info.profile</code>,{" "}
+                                <code className="font-mono">user.info.stats</code>
+                              </>
+                            ) : null}
+                            , <code className="font-mono">video.upload</code>
+                            {includeTikTokPublishScope ? (
+                              <>
+                                , <code className="font-mono">video.publish</code>
+                              </>
+                            ) : null}
+                            {includeTikTokVideoListScope ? (
+                              <>
+                                , <code className="font-mono">video.list</code>
+                              </>
+                            ) : null}
+                            ). Redirect URI:{" "}
+                            <code className="font-mono text-foreground">{provider.redirectUri}</code>
+                          </>
+                        ) : (
+                          <>
+                            Optional: add{" "}
+                            <code className="font-mono font-bold text-foreground">TIKTOK_CLIENT_KEY</code>{" "}
+                            and{" "}
+                            <code className="font-mono font-bold text-foreground">TIKTOK_CLIENT_SECRET</code>{" "}
+                            in <code className="font-mono">.env</code> for Direct Post / Inbox Drafts. Redirect URI:{" "}
+                            <code className="font-mono text-foreground">{provider.redirectUri}</code>
+                          </>
+                        )}
+                      </p>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="neutral"
+                        onClick={() => copyUri(provider.redirectUri)}
+                        className="cursor-pointer font-bold"
+                      >
+                        <Copy className="size-3" aria-hidden="true" />
+                        <span>Copy URI</span>
+                      </Button>
+                    </div>
+                  </div>
                 )}
 
                 {checklistOpen && (

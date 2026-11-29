@@ -64,7 +64,7 @@ export default async function VideoAnalyticsDetailPage({
       include: {
         jobs: {
           where: {
-            platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM"] },
+            platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"] },
             status: { not: "CANCELLED" },
           },
           orderBy: { scheduledAtUtc: "asc" },

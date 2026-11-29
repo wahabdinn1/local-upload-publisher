@@ -5,8 +5,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { signMediaAsset } from "@/lib/crypto";
 import { getEnv, getMediaRoot } from "@/lib/env";
+import { DEFAULT_API_TIMEOUT_MS, fetchWithTimeout } from "@/lib/http";
 import { getValidMetaAccountToken, markMetaAccountReauthRequired } from "@/lib/oauth/meta";
 import { prisma } from "@/lib/prisma";
+import { probePublicTunnelHealth } from "@/worker/tunnel";
 import { PlatformApiError } from "../publishing/retry";
 import { validateForPlatform } from "../publishing/validation";
 import {
@@ -362,7 +364,12 @@ export async function pollInstagramContainerUntilReady(opts: {
     url.searchParams.set("fields", "status_code,status");
     url.searchParams.set("access_token", opts.accessToken);
 
-    const res = await fetchImpl(url.toString());
+    const res = await fetchWithTimeout(
+      url.toString(),
+      undefined,
+      DEFAULT_API_TIMEOUT_MS,
+      fetchImpl
+    );
     const data = (await res.json().catch(() => ({}))) as MetaGraphErrorPayload & {
       status_code?: string;
       status?: string;
@@ -460,10 +467,19 @@ async function prepareInstagramTunnelHdFile(
   }
 }
 
+export function isPublicPullFailureError(err: unknown): boolean {
+  if (!(err instanceof PlatformApiError)) return false;
+  if (err.code === "IG_CONTAINER_ERROR" || err.code === "IG_CONTAINER_EXPIRED") {
+    return true;
+  }
+  return /2207077|2207052|Media upload has failed/i.test(err.message);
+}
+
 async function resolveOptionalInstagramPublicMediaUrls(
   videoId: string,
   hasThumbnail9x16: boolean,
-  preferHdDerivative = false
+  preferHdDerivative = false,
+  skipHealthCheck = false
 ): Promise<{ videoUrl: string | null; coverUrl: string | null }> {
   const rows = await prisma.appSetting
     .findMany({
@@ -476,20 +492,35 @@ async function resolveOptionalInstagramPublicMediaUrls(
     .catch(() => []);
   const map = new Map(rows.map((r) => [r.key, r.value]));
   const manualBase = map.get("publicMediaBaseUrl")?.trim() ?? "";
-  const tunnelEnabled = map.get("enableInstagramTunnel") === "true";
+  const tunnelEnabled =
+    map.get("enableInstagramTunnel") === "true" || getEnv().ENABLE_SIGNED_MEDIA_SERVER;
   const activeTunnel = tunnelEnabled ? (map.get("worker.activeTunnelUrl")?.trim() ?? "") : "";
   const baseUrl = manualBase || activeTunnel;
   if (!baseUrl) return { videoUrl: null, coverUrl: null };
+  const cleanBase = baseUrl.replace(/\/+$/, "");
+
+  if (!skipHealthCheck) {
+    const reachable = await probePublicTunnelHealth(cleanBase, { timeoutMs: 6000 });
+    if (!reachable) {
+      console.warn(
+        `[instagram] Public media tunnel unreachable (${cleanBase}); falling back to direct rupload.`
+      );
+      return { videoUrl: null, coverUrl: null };
+    }
+  }
+
   try {
-    const { expires, signature } = signMediaAsset(videoId);
-    const cleanBase = baseUrl.replace(/\/+$/, "");
-    const sigParam = encodeURIComponent(signature);
+    const videoKind = preferHdDerivative ? "ig-hd" : "";
+    const videoSig = signMediaAsset(videoId, undefined, videoKind);
     const videoKindParam = preferHdDerivative ? "kind=ig-hd&" : "";
+    let coverUrl: string | null = null;
+    if (hasThumbnail9x16) {
+      const coverSig = signMediaAsset(videoId, undefined, "cover");
+      coverUrl = `${cleanBase}/media/${videoId}?kind=cover&expires=${coverSig.expires}&signature=${encodeURIComponent(coverSig.signature)}`;
+    }
     return {
-      videoUrl: `${cleanBase}/media/${videoId}?${videoKindParam}expires=${expires}&signature=${sigParam}`,
-      coverUrl: hasThumbnail9x16
-        ? `${cleanBase}/media/${videoId}?kind=cover&expires=${expires}&signature=${sigParam}`
-        : null,
+      videoUrl: `${cleanBase}/media/${videoId}?${videoKindParam}expires=${videoSig.expires}&signature=${encodeURIComponent(videoSig.signature)}`,
+      coverUrl,
     };
   } catch {
     return { videoUrl: null, coverUrl: null };
@@ -516,12 +547,19 @@ export const instagramAdapter: PlatformAdapter = {
   async publishOrSchedule(input: PublishInput): Promise<PublishResult> {
     const issues = this.validate(input).filter((i) => i.level === "error");
     if (issues.length > 0) {
-      throw new Error(issues[0].message);
+      throw new PlatformApiError({
+        message: issues.map((i) => i.message).join(" "),
+        code: "VALIDATION_ERROR",
+        retryable: false,
+      });
     }
     if (!input.accountId) {
-      throw new Error(
-        "Instagram job has no connected Professional account. Connect Meta in Accounts first."
-      );
+      throw new PlatformApiError({
+        message:
+          "Instagram job has no connected Professional account. Connect Meta in Accounts first.",
+        code: "NO_CONNECTED_ACCOUNT",
+        retryable: false,
+      });
     }
 
     const { accessToken, platformAccountId: igUserId } = await getValidMetaAccountToken(
@@ -608,65 +646,82 @@ export const instagramAdapter: PlatformAdapter = {
         ? await resolveOptionalInstagramPublicMediaUrls(
             jobRow.videoId,
             Boolean(input.thumbnail9x16Path),
+            true,
             true
           )
         : initialPublicUrls;
     effectiveFileSize = prepared.uploadSizeBytes;
+    const cleanupPaths: string[] = [];
+    if (prepared.cleanupPath) {
+      cleanupPaths.push(prepared.cleanupPath);
+    }
+
+    const createInstagramContainer = async (opts: {
+      videoUrl?: string | null;
+      coverUrl?: string | null;
+    }): Promise<SavedInstagramContainer> => {
+      const params = buildInstagramContainerParams({
+        caption: input.caption,
+        attributionText: input.attributionText,
+        shareToFeed: input.platformOptions.shareToFeed !== false,
+        thumbOffsetMs:
+          typeof input.platformOptions.thumbOffsetMs === "number"
+            ? input.platformOptions.thumbOffsetMs
+            : 1000,
+        coverUrl: opts.coverUrl,
+        videoUrl: opts.videoUrl,
+      });
+
+      const body = new URLSearchParams({
+        ...params,
+        access_token: accessToken,
+      });
+
+      const createRes = await fetchWithTimeout(
+        `https://graph.facebook.com/${graphVersion}/${igUserId}/media`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString(),
+        }
+      );
+      const createData = (await createRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+        id?: string;
+        uri?: string;
+      };
+
+      if (!createRes.ok || !createData.id) {
+        const classified = classifyMetaGraphError(createRes.status, createData);
+        if (classified.isAuthExpired && input.accountId) {
+          await markMetaAccountReauthRequired(input.accountId);
+        }
+        throwMetaGraphError(createRes.status, createData, "Instagram container creation failed");
+      }
+
+      const nextContainer: SavedInstagramContainer = {
+        containerId: createData.id,
+        uploadUrl:
+          createData.uri ||
+          `https://rupload.facebook.com/ig-api-upload/${graphVersion}/${createData.id}`,
+      };
+
+      await prisma.publishJob
+        .update({
+          where: { id: input.jobId },
+          data: { remoteContainerId: JSON.stringify(nextContainer) },
+        })
+        .catch(() => null);
+
+      return nextContainer;
+    };
 
     try {
-      // Step 1: Create Reels container (async video_url pull if publicMediaBaseUrl is configured, else rupload)
+      // Step 1: Create Reels container (async video_url pull if tunnel is healthy, else direct rupload)
       if (!container) {
-        const params = buildInstagramContainerParams({
-          caption: input.caption,
-          attributionText: input.attributionText,
-          shareToFeed: input.platformOptions.shareToFeed !== false,
-          thumbOffsetMs:
-            typeof input.platformOptions.thumbOffsetMs === "number"
-              ? input.platformOptions.thumbOffsetMs
-              : 1000,
-          coverUrl: publicUrls.coverUrl,
+        container = await createInstagramContainer({
           videoUrl: publicUrls.videoUrl,
+          coverUrl: publicUrls.coverUrl,
         });
-
-        const body = new URLSearchParams({
-          ...params,
-          access_token: accessToken,
-        });
-
-        const createRes = await fetch(
-          `https://graph.facebook.com/${graphVersion}/${igUserId}/media`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
-            body: body.toString(),
-          }
-        );
-        const createData = (await createRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
-          id?: string;
-          uri?: string;
-        };
-
-        if (!createRes.ok || !createData.id) {
-          const classified = classifyMetaGraphError(createRes.status, createData);
-          if (classified.isAuthExpired && input.accountId) {
-            await markMetaAccountReauthRequired(input.accountId);
-          }
-          throwMetaGraphError(createRes.status, createData, "Instagram container creation failed");
-        }
-
-        container = {
-          containerId: createData.id,
-          uploadUrl:
-            createData.uri ||
-            `https://rupload.facebook.com/ig-api-upload/${graphVersion}/${createData.id}`,
-        };
-
-        await prisma.publishJob
-          .update({
-            where: { id: input.jobId },
-            data: { remoteContainerId: JSON.stringify(container) },
-          })
-          .catch(() => null);
       }
 
       // Step 2: Upload binary to rupload.facebook.com (skipped when Meta pulls via video_url)
@@ -685,13 +740,56 @@ export const instagramAdapter: PlatformAdapter = {
       }
 
       // Step 3: Poll until container status_code === FINISHED
+      // If public tunnel pull fails (e.g. error 2207077 from transient tunnel drop), automatically
+      // fall back to direct rupload.facebook.com binary upload in the same attempt.
       await emitProgress("FINALIZING", effectiveFileSize, 0, 90);
       if (!skipPolling) {
-        await pollInstagramContainerUntilReady({
-          containerId: container.containerId,
-          accessToken,
-          graphVersion,
-        });
+        try {
+          await pollInstagramContainerUntilReady({
+            containerId: container.containerId,
+            accessToken,
+            graphVersion,
+          });
+        } catch (pollErr) {
+          if (usePublicPull && !skipUpload && isPublicPullFailureError(pollErr)) {
+            console.warn(
+              `[instagram] Public video_url pull failed (${pollErr instanceof Error ? pollErr.message : String(pollErr)}); falling back to direct rupload.`
+            );
+            const fallbackPrepared = await prepareInstagramUploadFile(
+              input.filePath,
+              stat.size,
+              input.durationMs
+            );
+            if (fallbackPrepared.cleanupPath) {
+              cleanupPaths.push(fallbackPrepared.cleanupPath);
+            }
+            effectiveFileSize = fallbackPrepared.uploadSizeBytes;
+            container = await createInstagramContainer({
+              videoUrl: null,
+              coverUrl: null,
+            });
+            await uploadFileToMetaRupload({
+              uploadUrl: container.uploadUrl,
+              filePath: fallbackPrepared.uploadPath,
+              totalBytes: effectiveFileSize,
+              startOffset: 0,
+              accessToken,
+              onProgress: (bytesUploaded, bytesPerSec) => {
+                const pct =
+                  effectiveFileSize > 0 ? 10 + (bytesUploaded / effectiveFileSize) * 75 : 85;
+                return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
+              },
+            });
+            await emitProgress("FINALIZING", effectiveFileSize, 0, 90);
+            await pollInstagramContainerUntilReady({
+              containerId: container.containerId,
+              accessToken,
+              graphVersion,
+            });
+          } else {
+            throw pollErr;
+          }
+        }
       }
 
       // Step 4: Publish the finished Reels container
@@ -700,7 +798,7 @@ export const instagramAdapter: PlatformAdapter = {
         creation_id: container.containerId,
         access_token: accessToken,
       });
-      const publishRes = await fetch(
+      const publishRes = await fetchWithTimeout(
         `https://graph.facebook.com/${graphVersion}/${igUserId}/media_publish`,
         {
           method: "POST",
@@ -727,7 +825,7 @@ export const instagramAdapter: PlatformAdapter = {
         );
         linkUrl.searchParams.set("fields", "permalink");
         linkUrl.searchParams.set("access_token", accessToken);
-        const linkRes = await fetch(linkUrl.toString());
+        const linkRes = await fetchWithTimeout(linkUrl.toString());
         if (linkRes.ok) {
           const linkData = (await linkRes.json().catch(() => ({}))) as { permalink?: string };
           if (linkData.permalink) remoteUrl = linkData.permalink;
@@ -746,8 +844,8 @@ export const instagramAdapter: PlatformAdapter = {
         message: `Published Instagram Reel (${publishData.id}).`,
       };
     } finally {
-      if (prepared.cleanupPath) {
-        fs.rmSync(/*turbopackIgnore: true*/ prepared.cleanupPath, { force: true });
+      for (const cleanupPath of cleanupPaths) {
+        fs.rmSync(/*turbopackIgnore: true*/ cleanupPath, { force: true });
       }
     }
   },

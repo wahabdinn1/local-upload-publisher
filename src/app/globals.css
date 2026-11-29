@@ -1,8 +1,9 @@
-/* Hallmark · checked: 2026-11-25 · genre: modern-minimal (inferred) · shape: app screen · surface: absolute
+/* Hallmark · checked: 2026-11-27 · genre: modern-minimal (inferred) · shape: app screen · surface: absolute
  * built: the project · redesign: polish · v2.0.0 */
 @import "tailwindcss";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
+@import "./tokens.css";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -62,100 +63,6 @@
   --font-weight-heading: 700;
 }
 
-/* Neobrutalism Light Mode (Yellow Palette — Default) */
-:root {
-  color-scheme: light;
-  --background: hsl(54, 92%, 88%);
-  --secondary-background: oklch(100% 0 0);
-  --foreground: oklch(0% 0 0);
-  --main: hsl(49, 100%, 49%);
-  --main-foreground: oklch(0% 0 0);
-  --border: oklch(0% 0 0);
-  --ring: oklch(0% 0 0);
-  --overlay: oklch(0% 0 0 / 0.8);
-  --shadow: 4px 4px 0px 0px var(--border);
-
-  --muted: hsl(52, 62%, 82%);
-  --muted-foreground: oklch(28% 0.01 85);
-  --accent: hsl(50, 95%, 74%);
-  --accent-foreground: oklch(0% 0 0);
-  --destructive: #ff4d50;
-  --destructive-foreground: oklch(0% 0 0);
-
-  --chart-1: #facc00;
-  --chart-2: #ff8c00;
-  --chart-3: #ff4d50;
-  --chart-4: #00d696;
-  --chart-5: #0099ff;
-  --chart-active-dot: #000000;
-
-  /* Bold Neobrutalism Semantic & Brand Fills (Light — Black Ink >= 7:1) */
-  --status-success-bg: #7bf1a8;
-  --status-success-fg: #000000;
-  --status-warning-bg: #ffd230;
-  --status-warning-fg: #000000;
-  --status-info-bg: #8ec5ff;
-  --status-info-fg: #000000;
-  --status-error-bg: #ff8f92;
-  --status-error-fg: #000000;
-
-  --brand-yt-bg: #ff7a7d;
-  --brand-yt-fg: #000000;
-  --brand-fb-bg: #82b8ff;
-  --brand-fb-fg: #000000;
-  --brand-ig-bg: #ff99d6;
-  --brand-ig-fg: #000000;
-  --brand-tt-bg: #6ef2e6;
-  --brand-tt-fg: #000000;
-}
-
-/* Neobrutalism Dark Mode (Warm Charcoal + Electric Yellow) */
-.dark {
-  color-scheme: dark;
-  --background: oklch(21.5% 0.012 85);
-  --secondary-background: oklch(26.5% 0.014 85);
-  --foreground: oklch(96% 0.008 85);
-  --main: hsl(49, 100%, 49%);
-  --main-foreground: oklch(0% 0 0);
-  --border: oklch(0% 0 0);
-  --ring: oklch(96% 0.008 85);
-  --overlay: oklch(0% 0 0 / 0.8);
-  --shadow: 4px 4px 0px 0px var(--border);
-
-  --muted: oklch(31% 0.015 85);
-  --muted-foreground: oklch(78% 0.012 85);
-  --accent: oklch(33% 0.02 85);
-  --accent-foreground: oklch(96% 0.008 85);
-  --destructive: #ff6b6e;
-  --destructive-foreground: oklch(0% 0 0);
-
-  --chart-1: #facc00;
-  --chart-2: #ff9f1c;
-  --chart-3: #ff6669;
-  --chart-4: #00d696;
-  --chart-5: #0099ff;
-  --chart-active-dot: #ffffff;
-
-  /* Bold Neobrutalism Semantic & Brand Fills (Dark — Black Ink on Vivid Tiles) */
-  --status-success-bg: #4ade80;
-  --status-success-fg: #000000;
-  --status-warning-bg: #facc00;
-  --status-warning-fg: #000000;
-  --status-info-bg: #60a5fa;
-  --status-info-fg: #000000;
-  --status-error-bg: #ff7a7d;
-  --status-error-fg: #000000;
-
-  --brand-yt-bg: #ff7a7d;
-  --brand-yt-fg: #000000;
-  --brand-fb-bg: #6eb0ff;
-  --brand-fb-fg: #000000;
-  --brand-ig-bg: #ff8ed2;
-  --brand-ig-fg: #000000;
-  --brand-tt-bg: #5ce8dc;
-  --brand-tt-fg: #000000;
-}
-
 @layer base {
   * {
     border-color: var(--border);
@@ -210,12 +117,65 @@
 }
 
 /* Neobrutalism Surface & Utility Helpers */
+@keyframes neo-rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes neo-spark-sweep {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+.neo-enter {
+  animation: neo-rise 180ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.neo-spark-reveal {
+  animation: neo-spark-sweep 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.neo-delay-1 {
+  animation-delay: 20ms;
+}
+
+.neo-delay-2 {
+  animation-delay: 45ms;
+}
+
+.neo-delay-3 {
+  animation-delay: 70ms;
+}
+
+.neo-delay-4 {
+  animation-delay: 95ms;
+}
+
 .neo-card {
   background-color: var(--secondary-background);
   color: var(--foreground);
   border: 2px solid var(--border);
   border-radius: var(--radius-base);
   box-shadow: var(--shadow);
+}
+
+.table-head-wash {
+  background-color: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.table-head-wash:hover {
+  background-color: var(--accent);
 }
 
 .tabular-num {

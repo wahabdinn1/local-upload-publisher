@@ -1,9 +1,6 @@
-import Link from "next/link";
-import { FolderSync, Plus } from "lucide-react";
 import { AppSidebar } from "@/components/app-sidebar";
-import { ThemeToggle } from "@/components/theme-toggle";
+import { TopbarActions } from "@/components/topbar-actions";
 import { WibClock } from "@/components/wib-clock";
-import { Button } from "@/components/ui/button";
 import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { requirePageAuth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
@@ -18,9 +15,30 @@ export default async function DashboardLayout({
 }) {
   await requirePageAuth();
 
-  const heartbeat = await prisma.workerHeartbeat
-    .findUnique({ where: { id: "primary" } })
-    .catch(() => null);
+  const [heartbeat, libraryCount, queueCount, historyCount, accountsCount] = await Promise.all([
+    prisma.workerHeartbeat.findUnique({ where: { id: "primary" } }).catch(() => null),
+    prisma.video.count().catch(() => 0),
+    prisma.publishJob
+      .count({
+        where: {
+          status: {
+            in: [
+              "SCHEDULED",
+              "READY",
+              "PROCESSING",
+              "RETRY_WAIT",
+              "PLATFORM_SCHEDULED",
+              "ACTION_REQUIRED",
+            ],
+          },
+        },
+      })
+      .catch(() => 0),
+    prisma.publishJob
+      .count({ where: { status: { in: ["PUBLISHED", "FAILED"] } } })
+      .catch(() => 0),
+    prisma.connectedAccount.count({ where: { status: "CONNECTED" } }).catch(() => 0),
+  ]);
   const workerOnline = isTimestampRecent(heartbeat?.lastSeenAt);
 
   return (
@@ -32,7 +50,14 @@ export default async function DashboardLayout({
         } as React.CSSProperties
       }
     >
-      <AppSidebar />
+      <AppSidebar
+        counts={{
+          library: libraryCount,
+          queue: queueCount,
+          history: historyCount,
+          accounts: accountsCount,
+        }}
+      />
       <SidebarInset className="bg-background">
         <a
           href="#main-content"
@@ -60,29 +85,7 @@ export default async function DashboardLayout({
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
-            <ThemeToggle />
-            <Button
-              variant="neutral"
-              size="sm"
-              nativeButton={false}
-              render={<Link href="/library" />}
-              className="hidden lg:inline-flex"
-            >
-              <FolderSync className="size-4" aria-hidden="true" />
-              <span>Sync projects</span>
-            </Button>
-            <Button
-              variant="default"
-              size="sm"
-              nativeButton={false}
-              render={<Link href="/compose" />}
-            >
-              <Plus className="size-4" aria-hidden="true" />
-              <span className="lg:hidden">Compose</span>
-              <span className="hidden lg:inline">Batch compose</span>
-            </Button>
-          </div>
+          <TopbarActions />
         </header>
 
         <main id="main-content" className="min-w-0 w-full max-w-[1400px] mx-auto px-4 py-6 sm:px-6 lg:px-7 lg:py-8">

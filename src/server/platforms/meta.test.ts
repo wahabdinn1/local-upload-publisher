@@ -9,11 +9,17 @@ import {
   buildInstagramContainerParams,
   buildInstagramTunnelHdFfmpegArgs,
   computeInstagramEncodingTarget,
+  isPublicPullFailureError,
   needsInstagramNormalization,
   needsInstagramTunnelHdNormalization,
   pollInstagramContainerUntilReady,
 } from "./instagram";
-import { classifyMetaGraphError, uploadFileToMetaRupload } from "./meta-common";
+import { PlatformApiError } from "../publishing/retry";
+import {
+  classifyMetaGraphError,
+  probeMetaRuploadProgress,
+  uploadFileToMetaRupload,
+} from "./meta-common";
 
 test("classifyMetaGraphError separates transient rate limits, auth code 190, and hard validation errors", () => {
   const transient = classifyMetaGraphError(400, {
@@ -321,4 +327,63 @@ test("needsInstagramTunnelHdNormalization flags Remotion yuvj420p/bt470bg/>8Mbps
   assert.ok(args.includes("48000"));
   assert.ok(args.includes("+faststart"));
   assert.ok(args.includes("-use_editlist"));
+});
+
+test("isPublicPullFailureError detects Instagram 2207077 container errors and ignores auth/rate errors", () => {
+  assert.equal(
+    isPublicPullFailureError(
+      new PlatformApiError({
+        message: "Instagram container failed processing (ERROR: Error: Media upload has failed with error code 2207077).",
+        code: "IG_CONTAINER_ERROR",
+        retryable: false,
+      })
+    ),
+    true
+  );
+  assert.equal(
+    isPublicPullFailureError(
+      new PlatformApiError({
+        message: "Session has expired",
+        code: "META_190",
+        retryable: false,
+      })
+    ),
+    false
+  );
+  assert.equal(isPublicPullFailureError(new Error("generic error")), false);
+});
+
+test("probeMetaRuploadProgress flags expired sessions on 404/410 or EXPIRED status", async () => {
+  const gone = await probeMetaRuploadProgress({
+    nodeId: "vid-dead",
+    accessToken: "EAA_TOKEN",
+    graphVersion: "v22.0",
+    fetchImpl: async () => new Response("Not found", { status: 404 }),
+  });
+  assert.equal(gone.expired, true);
+  assert.equal(gone.uploadComplete, false);
+
+  const expiredStatus = await probeMetaRuploadProgress({
+    nodeId: "vid-expired",
+    accessToken: "EAA_TOKEN",
+    graphVersion: "v22.0",
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ status_code: "EXPIRED" }), { status: 200 }),
+  });
+  assert.equal(expiredStatus.expired, true);
+
+  const partial = await probeMetaRuploadProgress({
+    nodeId: "vid-partial",
+    accessToken: "EAA_TOKEN",
+    graphVersion: "v22.0",
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          status: { uploading_phase: { status: "in_progress", bytes_transferred: 4096 } },
+        }),
+        { status: 200 }
+      ),
+  });
+  assert.equal(partial.expired, false);
+  assert.equal(partial.bytesTransferred, 4096);
 });

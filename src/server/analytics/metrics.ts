@@ -1,9 +1,10 @@
-export type AnalyticsPlatform = "YOUTUBE" | "FACEBOOK" | "INSTAGRAM";
+export type AnalyticsPlatform = "YOUTUBE" | "FACEBOOK" | "INSTAGRAM" | "TIKTOK";
 
 export const ANALYTICS_PLATFORMS: readonly AnalyticsPlatform[] = [
   "YOUTUBE",
   "FACEBOOK",
   "INSTAGRAM",
+  "TIKTOK",
 ] as const;
 
 export type MetricValues = {
@@ -78,6 +79,7 @@ export type VideoComparisonPoint = {
   YOUTUBE: number;
   FACEBOOK: number;
   INSTAGRAM: number;
+  TIKTOK: number;
   total: number;
 };
 
@@ -143,6 +145,38 @@ export function parseYouTubeVideoStatistics(
     saves: 0,
     reach: 0,
   };
+}
+
+export function parseTikTokVideoMetrics(
+  video?: {
+    view_count?: string | number;
+    like_count?: string | number;
+    comment_count?: string | number;
+    share_count?: string | number;
+  } | null
+): MetricValues {
+  return {
+    views: toSafeInt(video?.view_count),
+    likes: toSafeInt(video?.like_count),
+    comments: toSafeInt(video?.comment_count),
+    shares: toSafeInt(video?.share_count),
+    saves: 0,
+    reach: 0,
+  };
+}
+
+export function extractTikTokVideoId(
+  remotePostId?: string | null,
+  publishedUrl?: string | null
+): string | null {
+  if (remotePostId && /^\d+$/.test(remotePostId.trim())) {
+    return remotePostId.trim();
+  }
+  if (publishedUrl) {
+    const match = publishedUrl.match(/\/video\/(\d+)/i);
+    if (match?.[1]) return match[1];
+  }
+  return null;
 }
 
 type MetaInsightsPayload = {
@@ -222,6 +256,12 @@ export function parseInstagramMediaMetrics(
     saves,
     reach,
   };
+}
+
+export function formatCompactNumber(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}K`;
+  return new Intl.NumberFormat("en-US").format(value);
 }
 
 export function computeEngagementRate(
@@ -386,6 +426,7 @@ export function buildVideoComparisonDataset(
     const yt = pick("YOUTUBE");
     const fb = pick("FACEBOOK");
     const ig = pick("INSTAGRAM");
+    const tt = pick("TIKTOK");
     const shortTitle =
       row.videoTitle.length > 22
         ? `${row.videoTitle.slice(0, 21).trimEnd()}…`
@@ -399,10 +440,11 @@ export function buildVideoComparisonDataset(
       YOUTUBE: yt,
       FACEBOOK: fb,
       INSTAGRAM: ig,
+      TIKTOK: tt,
       total:
         metric === "engagementRate"
           ? row.engagementRate
-          : yt + fb + ig,
+          : yt + fb + ig + tt,
     });
   }
 
@@ -429,6 +471,7 @@ export function aggregateAnalyticsDashboard(
     YOUTUBE: { ...emptyMetrics(), posts: 0, engagementRate: 0 },
     FACEBOOK: { ...emptyMetrics(), posts: 0, engagementRate: 0 },
     INSTAGRAM: { ...emptyMetrics(), posts: 0, engagementRate: 0 },
+    TIKTOK: { ...emptyMetrics(), posts: 0, engagementRate: 0 },
   };
 
   const totalsBase = emptyMetrics();
@@ -487,7 +530,7 @@ export function aggregateAnalyticsDashboard(
     const point: DailySeriesPoint = {
       dateKey,
       ...emptyMetrics(),
-      byPlatform: { YOUTUBE: 0, FACEBOOK: 0, INSTAGRAM: 0 },
+      byPlatform: { YOUTUBE: 0, FACEBOOK: 0, INSTAGRAM: 0, TIKTOK: 0 },
     };
 
     for (const { job, sortedSnapshots } of normalizedJobs) {
@@ -532,12 +575,19 @@ export function aggregateAnalyticsDashboard(
         totalSaves: 0,
         totalReach: 0,
         engagementRate: 0,
-        platformViews: { YOUTUBE: null, FACEBOOK: null, INSTAGRAM: null },
-        platformUrls: { YOUTUBE: null, FACEBOOK: null, INSTAGRAM: null },
-        platformMetrics: { YOUTUBE: null, FACEBOOK: null, INSTAGRAM: null },
+        platformViews: { YOUTUBE: null, FACEBOOK: null, INSTAGRAM: null, TIKTOK: null },
+        platformUrls: { YOUTUBE: null, FACEBOOK: null, INSTAGRAM: null, TIKTOK: null },
+        platformMetrics: { YOUTUBE: null, FACEBOOK: null, INSTAGRAM: null, TIKTOK: null },
       };
       videoMap.set(job.videoId, row);
     } else {
+      if (
+        job.videoTitle &&
+        job.videoTitle !== job.videoLabel &&
+        row.videoTitle === row.videoLabel
+      ) {
+        row.videoTitle = job.videoTitle;
+      }
       if (job.publishedAtIso < row.firstPublishedAtIso) {
         row.firstPublishedAtIso = job.publishedAtIso;
       }

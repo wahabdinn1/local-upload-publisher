@@ -1,4 +1,6 @@
 import { prisma } from "@/lib/prisma";
+import { safeJsonParse } from "@/lib/utils";
+import type { ParsedHubzKit } from "@/features/hubz-importer/parser";
 import { BatchComposerClient } from "@/features/composer/batch-composer-client";
 
 export const dynamic = "force-dynamic";
@@ -25,7 +27,7 @@ export default async function ComposePage({
     }),
     prisma.connectedAccount.findMany({
       where: { status: "CONNECTED" },
-      select: { id: true, platform: true, displayName: true },
+      select: { id: true, platform: true, displayName: true, scopes: true },
     }),
     prisma.appSetting.findUnique({
       where: { key: "defaultYoutubeCategoryId" },
@@ -42,7 +44,7 @@ export default async function ComposePage({
     durationMs: v.durationMs,
     width: v.width,
     height: v.height,
-    kit: v.importedKitJson ? JSON.parse(v.importedKitJson) : null,
+    kit: safeJsonParse<ParsedHubzKit>(v.importedKitJson),
     publishedPlatforms: Array.from(new Set(v.jobs.map((j) => j.platform))),
   }));
 

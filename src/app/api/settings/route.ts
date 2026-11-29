@@ -1,28 +1,27 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireApiAuth } from "@/lib/auth";
+import { isValidPublicMediaBaseUrl } from "@/lib/http";
 import { prisma } from "@/lib/prisma";
 
 const DEFAULT_SETTINGS: Record<string, string> = {
-  defaultTimezone: "Asia/Jakarta",
   defaultYoutubeCategoryId: "27",
-  defaultYoutubeLanguage: "id",
-  facebookOver90sDefaultBehavior: "FALLBACK_PAGE_VIDEO",
   enableInstagramTunnel: "false",
   enableAutoImportWatcher: "false",
   publicMediaBaseUrl: "",
 };
 
 const updateSettingsSchema = z.object({
-  defaultTimezone: z.string().min(1).optional(),
   defaultYoutubeCategoryId: z.string().min(1).optional(),
-  defaultYoutubeLanguage: z.string().min(1).optional(),
-  facebookOver90sDefaultBehavior: z
-    .enum(["FALLBACK_PAGE_VIDEO", "PROMPT", "TRIM_TO_90S"])
-    .optional(),
   enableInstagramTunnel: z.enum(["true", "false"]).optional(),
   enableAutoImportWatcher: z.enum(["true", "false"]).optional(),
-  publicMediaBaseUrl: z.string().optional(),
+  publicMediaBaseUrl: z
+    .string()
+    .trim()
+    .refine(isValidPublicMediaBaseUrl, {
+      message: "Public Media Base URL must be empty or a public https:// URL.",
+    })
+    .optional(),
 });
 
 export async function GET() {
@@ -44,7 +43,11 @@ export async function PATCH(request: Request) {
   const body = await request.json().catch(() => null);
   const parsed = updateSettingsSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: "Invalid settings payload." }, { status: 400 });
+    const firstIssue = parsed.error.issues[0]?.message;
+    return NextResponse.json(
+      { error: firstIssue || "Invalid settings payload." },
+      { status: 400 }
+    );
   }
 
   const entries = Object.entries(parsed.data).filter(([, v]) => v !== undefined) as Array<

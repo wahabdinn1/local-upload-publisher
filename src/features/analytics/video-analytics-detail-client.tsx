@@ -54,6 +54,7 @@ import {
   type CompareMetricKey,
   computeEngagementRate,
   computeViewsPerDay,
+  formatCompactNumber,
   groupDailySeriesByGranularity,
   type TrendGranularity,
 } from "@/server/analytics/metrics";
@@ -62,12 +63,14 @@ const PLATFORM_BAR_COLORS: Record<AnalyticsPlatform, string> = {
   YOUTUBE: "var(--brand-yt-bg)",
   FACEBOOK: "var(--brand-fb-bg)",
   INSTAGRAM: "var(--brand-ig-bg)",
+  TIKTOK: "var(--brand-tt-bg)",
 };
 
 const PLATFORM_LABELS: Record<AnalyticsPlatform, string> = {
   YOUTUBE: "YouTube",
   FACEBOOK: "Facebook",
   INSTAGRAM: "Instagram",
+  TIKTOK: "TikTok",
 };
 
 const COMPARE_METRIC_TABS: Array<{ id: CompareMetricKey; label: string }> = [
@@ -88,19 +91,15 @@ const platformChartConfig = {
   YOUTUBE: { label: "YouTube", color: "var(--brand-yt-bg)" },
   FACEBOOK: { label: "Facebook", color: "var(--brand-fb-bg)" },
   INSTAGRAM: { label: "Instagram", color: "var(--brand-ig-bg)" },
+  TIKTOK: { label: "TikTok", color: "var(--brand-tt-bg)" },
 } satisfies ChartConfig;
 
 const stackedChartConfig = {
   YOUTUBE: { label: "YouTube", color: "var(--brand-yt-bg)" },
   FACEBOOK: { label: "Facebook", color: "var(--brand-fb-bg)" },
   INSTAGRAM: { label: "Instagram", color: "var(--brand-ig-bg)" },
+  TIKTOK: { label: "TikTok", color: "var(--brand-tt-bg)" },
 } satisfies ChartConfig;
-
-function formatCompactNumber(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}K`;
-  return new Intl.NumberFormat("en-US").format(value);
-}
 
 function formatMetricLabel(value: number, metric: CompareMetricKey): string {
   if (metric === "engagementRate") return `${value.toFixed(1)}%`;
@@ -179,6 +178,7 @@ export function VideoAnalyticsDetailClient({
       YOUTUBE: point.byPlatform.YOUTUBE,
       FACEBOOK: point.byPlatform.FACEBOOK,
       INSTAGRAM: point.byPlatform.INSTAGRAM,
+      TIKTOK: point.byPlatform.TIKTOK,
     }));
     if (raw.length === 1) {
       return [
@@ -189,6 +189,7 @@ export function VideoAnalyticsDetailClient({
           YOUTUBE: 0,
           FACEBOOK: 0,
           INSTAGRAM: 0,
+          TIKTOK: 0,
         },
         raw[0],
       ];
@@ -576,6 +577,14 @@ export function VideoAnalyticsDetailClient({
                     content={<ChartTooltipContent indicator="dot" />}
                   />
                   <Area
+                    dataKey="TIKTOK"
+                    type="natural"
+                    fill="var(--color-TIKTOK)"
+                    stroke="var(--color-TIKTOK)"
+                    activeDot={{ fill: "var(--chart-active-dot)" }}
+                    stackId="a"
+                  />
+                  <Area
                     dataKey="INSTAGRAM"
                     type="natural"
                     fill="var(--color-INSTAGRAM)"
@@ -631,7 +640,7 @@ export function VideoAnalyticsDetailClient({
           Per-platform breakdown &amp; published metadata
         </h2>
 
-        <div className="grid gap-5 xl:grid-cols-3">
+        <div className="grid gap-5 md:grid-cols-2 2xl:grid-cols-4">
           {ANALYTICS_PLATFORMS.map((platform) => {
             const job =
               platformJobs.find((j) => j.platform === platform && j.status === "PUBLISHED") ??
@@ -784,22 +793,22 @@ export function VideoAnalyticsDetailClient({
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-bold text-muted-foreground">First comment</span>
                             {job.commentStatus === "POSTED" && (
-                              <span className="pill-success rounded-base px-1.5 py-0 text-[10px] font-bold">
+                              <span className="pill-success rounded-base px-1.5 py-0.5 text-[11px] font-bold">
                                 Commented
                               </span>
                             )}
                             {job.commentStatus === "SKIPPED" && (
                               <span
                                 title={job.commentError ?? undefined}
-                                className="pill-warning rounded-base px-1.5 py-0 text-[10px] font-bold"
+                                className="text-[11px] font-medium text-muted-foreground"
                               >
-                                Skipped
+                                No auto-comment
                               </span>
                             )}
                             {job.commentStatus === "FAILED" && (
                               <span
                                 title={job.commentError ?? undefined}
-                                className="pill-error rounded-base px-1.5 py-0 text-[10px] font-bold"
+                                className="pill-error rounded-base px-1.5 py-0.5 text-[11px] font-bold"
                               >
                                 Failed
                               </span>

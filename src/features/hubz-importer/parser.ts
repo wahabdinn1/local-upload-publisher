@@ -11,6 +11,8 @@ export const parsedHubzKitSchema = z.object({
   facebookHashtags: z.array(z.string()).default([]),
   instagramCaption: z.string().default(""),
   instagramHashtags: z.array(z.string()).default([]),
+  tiktokCaption: z.string().default(""),
+  tiktokHashtags: z.array(z.string()).default([]),
   socialCaption: z.string().default(""),
   socialHashtags: z.array(z.string()).default([]),
   youtubeTags: z.array(z.string()).default([]),
@@ -134,12 +136,21 @@ export function parseHubzMetadataMarkdown(markdown: string): ParsedHubzKit {
   const igBlock =
     extractCodeBlockAfterHeading(markdown, /###\s+Instagram(?:\s+Reels)?[^\r\n]*/i) ||
     sharedSocialBlock;
+  const ttBlock =
+    extractCodeBlockAfterHeading(
+      markdown,
+      /###\s+TikTok(?!\s*\/\s*Instagram)[^\r\n]*/i
+    ) ||
+    sharedSocialBlock ||
+    igBlock;
   const fbBlock =
     extractCodeBlockAfterHeading(
       markdown,
       /###\s+Facebook(?:\s+Page\s*\/\s*Reels|\s+Reels|\s+Page)[^\r\n]*/i
-    ) || sharedSocialBlock;
-  const socialBlock = sharedSocialBlock || igBlock || fbBlock;
+    ) ||
+    sharedSocialBlock ||
+    igBlock;
+  const socialBlock = sharedSocialBlock || igBlock || ttBlock || fbBlock;
   const attributionText = extractCodeBlockAfterHeading(
     markdown,
     /###\s+Atribusi Audio Wajib[^\r\n]*/i
@@ -173,6 +184,7 @@ export function parseHubzMetadataMarkdown(markdown: string): ParsedHubzKit {
   const yt = stripTrailingHashtagLine(ytBlock);
   const fb = stripTrailingHashtagLine(fbBlock);
   const ig = stripTrailingHashtagLine(igBlock);
+  const tt = stripTrailingHashtagLine(ttBlock);
   const social = stripTrailingHashtagLine(socialBlock);
 
   return parsedHubzKitSchema.parse({
@@ -186,6 +198,8 @@ export function parseHubzMetadataMarkdown(markdown: string): ParsedHubzKit {
     facebookHashtags: fb.hashtags,
     instagramCaption: ig.body,
     instagramHashtags: ig.hashtags,
+    tiktokCaption: tt.body,
+    tiktokHashtags: tt.hashtags,
     socialCaption: social.body,
     socialHashtags: social.hashtags,
     youtubeTags,

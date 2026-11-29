@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
@@ -68,7 +68,15 @@ export type LibraryVideoItem = {
   audioCodec: string | null;
   kit: ParsedHubzKit | null;
   jobCount: number;
+  publishedPlatforms?: string[];
   createdAt: string;
+};
+
+const PLATFORM_CHIP_META: Record<string, { short: string; cls: string }> = {
+  YOUTUBE: { short: "YT", cls: "brand-yt" },
+  FACEBOOK: { short: "FB", cls: "brand-fb" },
+  INSTAGRAM: { short: "IG", cls: "brand-ig" },
+  TIKTOK: { short: "TT", cls: "brand-tt" },
 };
 
 type ScanResult = {
@@ -99,6 +107,7 @@ export function LibraryClient({
   initialScan: ScanResult;
 }) {
   const router = useRouter();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [videos, setVideos] = useState<LibraryVideoItem[]>(initialVideos);
   const [scan, setScan] = useState<ScanResult>(initialScan);
   const [selectedSlugs, setSelectedSlugs] = useState<string[]>(
@@ -361,6 +370,11 @@ export function LibraryClient({
               {proj.kit.titleVariants.length} titles
             </span>
           )}
+          {proj.kit?.tiktokCaption && (
+            <span className="brand-tt rounded-base px-2 py-0.5 text-xs font-bold">
+              TikTok
+            </span>
+          )}
           {proj.kit?.attributionText && (
             <span className="pill-warning rounded-base px-2 py-0.5 text-xs font-bold">
               CC BY 3.0
@@ -424,21 +438,26 @@ export function LibraryClient({
           </Button>
 
           <Button
+            type="button"
             variant="neutral"
             size="sm"
-            nativeButton={false}
-            render={<label className="cursor-pointer" />}
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploading}
+            className="cursor-pointer"
           >
             <Upload className="size-4" aria-hidden="true" />
             <span>{uploading ? "Uploading…" : "Upload MP4"}</span>
-            <input
-              type="file"
-              accept=".mp4,.mov,.webm"
-              className="hidden"
-              onChange={handleManualUpload}
-              disabled={uploading}
-            />
           </Button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".mp4,.mov,.webm"
+            className="sr-only"
+            tabIndex={-1}
+            aria-label="Upload MP4 file"
+            onChange={handleManualUpload}
+            disabled={uploading}
+          />
         </div>
       </div>
 
@@ -710,8 +729,8 @@ export function LibraryClient({
                       : "neo-card overflow-hidden flex flex-col"
                   }
                 >
-                  {/* 9:16 Poster Frame */}
-                  <div className="media-frame aspect-[9/14] w-full border-b-2 border-border">
+                  {/* Portrait Poster Frame */}
+                  <div className="media-frame aspect-[4/5] w-full border-b-2 border-border">
                     {thumb ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img
@@ -758,14 +777,16 @@ export function LibraryClient({
                             video.kit?.projectTitle ||
                             video.originalName}
                         </h3>
-                        <p className="font-mono text-xs text-muted-foreground truncate">
-                          {video.sourceProjectSlug ?? video.originalName}
-                        </p>
+                        {video.sourceProjectSlug && (
+                          <p className="font-mono text-xs text-muted-foreground truncate">
+                            {video.sourceProjectSlug}
+                          </p>
+                        )}
                       </div>
 
                       <div className="space-y-1">
                         <div className="flex items-center justify-between text-xs text-muted-foreground">
-                          <span className="font-medium">FB Reels 90s cap</span>
+                          <span className="font-medium">Reels limit (90s)</span>
                           <span className="tabular-num font-bold text-foreground">
                             {durationSec.toFixed(1)}s
                           </span>
@@ -799,20 +820,58 @@ export function LibraryClient({
                         </div>
                       </dl>
 
-                      <div className="flex flex-wrap gap-1.5">
-                        {video.subtitlePath && (
-                          <span className="pill-neutral inline-flex items-center gap-1 rounded-base px-2 py-0.5 text-xs font-bold">
-                            <Subtitles className="size-3" aria-hidden="true" />
-                            SRT
-                          </span>
-                        )}
-                        {over90s && (
-                          <span className="pill-warning inline-flex items-center gap-1 rounded-base px-2 py-0.5 text-xs font-bold">
-                            <AlertTriangle className="size-3" aria-hidden="true" />
-                            &gt; 90s (Page Video)
-                          </span>
-                        )}
-                      </div>
+                      {(video.subtitlePath ||
+                        video.kit?.tiktokCaption ||
+                        over90s ||
+                        (video.publishedPlatforms?.length ?? 0) > 0) && (
+                        <div className="space-y-2">
+                          {(video.subtitlePath || video.kit?.tiktokCaption) && (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                              {video.subtitlePath && (
+                                <span
+                                  title="Includes .srt caption file for YouTube"
+                                  className="inline-flex items-center gap-1 font-medium"
+                                >
+                                  <Subtitles className="size-3.5 text-foreground" aria-hidden="true" />
+                                  <span>Captions</span>
+                                </span>
+                              )}
+                              {video.kit?.tiktokCaption && (
+                                <span
+                                  title="Includes dedicated TikTok caption & hashtags"
+                                  className="font-medium text-foreground"
+                                >
+                                  TikTok copy ready
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {(over90s || (video.publishedPlatforms?.length ?? 0) > 0) && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {over90s && (
+                                <span className="pill-warning inline-flex items-center gap-1 rounded-base px-2 py-0.5 text-[11px] font-bold">
+                                  <AlertTriangle className="size-3" aria-hidden="true" />
+                                  Over 90s (Page Video)
+                                </span>
+                              )}
+                              {(video.publishedPlatforms ?? []).map((p) => {
+                                const chip = PLATFORM_CHIP_META[p];
+                                if (!chip) return null;
+                                return (
+                                  <span
+                                    key={p}
+                                    title={`Published or scheduled on ${p}`}
+                                    className={`${chip.cls} rounded-base px-1.5 py-0.5 text-[11px] font-bold`}
+                                  >
+                                    {chip.short}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center justify-between gap-2 border-t-2 border-border pt-3">

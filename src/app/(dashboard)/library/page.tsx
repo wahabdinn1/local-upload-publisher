@@ -1,4 +1,6 @@
 import { prisma } from "@/lib/prisma";
+import { safeJsonParse } from "@/lib/utils";
+import type { ParsedHubzKit } from "@/features/hubz-importer/parser";
 import { scanHubzProjects } from "@/features/hubz-importer/scanner";
 import { LibraryClient } from "@/features/library/library-client";
 
@@ -8,7 +10,13 @@ export default async function LibraryPage() {
   const [videos, scan] = await Promise.all([
     prisma.video.findMany({
       orderBy: { createdAt: "desc" },
-      include: { _count: { select: { jobs: true } } },
+      include: {
+        _count: { select: { jobs: true } },
+        jobs: {
+          where: { status: { in: ["PUBLISHED", "PLATFORM_SCHEDULED"] } },
+          select: { platform: true },
+        },
+      },
     }),
     scanHubzProjects(),
   ]);
@@ -28,8 +36,9 @@ export default async function LibraryPage() {
     fps: v.fps,
     videoCodec: v.videoCodec,
     audioCodec: v.audioCodec,
-    kit: v.importedKitJson ? JSON.parse(v.importedKitJson) : null,
+    kit: safeJsonParse<ParsedHubzKit>(v.importedKitJson),
     jobCount: v._count.jobs,
+    publishedPlatforms: Array.from(new Set(v.jobs.map((j) => j.platform))),
     createdAt: v.createdAt.toISOString(),
   }));
 

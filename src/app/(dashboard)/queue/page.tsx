@@ -61,6 +61,7 @@ export default async function QueuePage() {
   const serialized = jobs.map((j) => ({
     id: j.id,
     platform: j.platform,
+    accountId: j.accountId,
     status: j.status,
     title: j.title,
     caption: j.caption,

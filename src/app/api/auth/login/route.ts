@@ -13,10 +13,9 @@ const loginSchema = z.object({
 });
 
 export async function POST(request: Request) {
-  const clientKey = request.headers.get("x-forwarded-for") ?? "localhost";
-  if (!checkLoginRateLimit(clientKey)) {
+  if (!checkLoginRateLimit("local-admin")) {
     return NextResponse.json(
-      { error: "Terlalu banyak percobaan login. Tunggu 1 menit." },
+      { error: "Too many login attempts. Please wait 1 minute." },
       { status: 429 }
     );
   }
@@ -24,11 +23,21 @@ export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
   const parsed = loginSchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: "Password wajib diisi." }, { status: 400 });
+    return NextResponse.json({ error: "Password is required." }, { status: 400 });
   }
 
-  if (!verifyLocalPassword(parsed.data.password)) {
-    return NextResponse.json({ error: "Password salah." }, { status: 401 });
+  let valid = false;
+  try {
+    valid = verifyLocalPassword(parsed.data.password);
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Authentication is not configured." },
+      { status: 503 }
+    );
+  }
+
+  if (!valid) {
+    return NextResponse.json({ error: "Invalid password." }, { status: 401 });
   }
 
   const token = createSessionToken();

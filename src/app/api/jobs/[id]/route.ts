@@ -2,6 +2,13 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireApiAuth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import type { Platform } from "@/server/platforms/types";
+import { resolveQueuedJobStatus } from "@/server/publishing/validation";
+
+const httpUrlSchema = z
+  .string()
+  .url()
+  .refine((u) => /^https?:\/\//i.test(u), "URL must start with http:// or https://");
 
 const patchJobSchema = z.object({
   status: z
@@ -15,7 +22,7 @@ const patchJobSchema = z.object({
       "CANCELLED",
     ])
     .optional(),
-  publishedUrl: z.string().url().nullable().optional(),
+  publishedUrl: httpUrlSchema.nullable().optional(),
   scheduledAtUtc: z.string().datetime().optional(),
   caption: z.string().min(1).optional(),
   title: z.string().nullable().optional(),
@@ -42,11 +49,24 @@ export async function PATCH(
   if (!existing) {
     return NextResponse.json({ error: "Job not found." }, { status: 404 });
   }
+  if (existing.status === "PROCESSING") {
+    return NextResponse.json(
+      { error: "Cannot modify a job while it is actively uploading." },
+      { status: 409 }
+    );
+  }
+
+  const effectiveScheduledAt = parsed.data.scheduledAtUtc
+    ? new Date(parsed.data.scheduledAtUtc)
+    : existing.scheduledAtUtc;
 
   const nextStatus =
-    parsed.data.status === "SCHEDULED" &&
-    (existing.platform === "YOUTUBE" || existing.platform === "FACEBOOK")
-      ? "READY"
+    parsed.data.status === "SCHEDULED" || parsed.data.status === "READY"
+      ? resolveQueuedJobStatus({
+          platform: existing.platform as Platform,
+          accountId: existing.accountId,
+          scheduledAt: effectiveScheduledAt,
+        })
       : parsed.data.status;
 
   const updated = await prisma.publishJob.update({
@@ -56,9 +76,7 @@ export async function PATCH(
       ...(parsed.data.publishedUrl !== undefined
         ? { publishedUrl: parsed.data.publishedUrl }
         : {}),
-      ...(parsed.data.scheduledAtUtc
-        ? { scheduledAtUtc: new Date(parsed.data.scheduledAtUtc) }
-        : {}),
+      ...(parsed.data.scheduledAtUtc ? { scheduledAtUtc: effectiveScheduledAt } : {}),
       ...(parsed.data.caption ? { caption: parsed.data.caption } : {}),
       ...(parsed.data.title !== undefined ? { title: parsed.data.title } : {}),
       ...(nextStatus === "SCHEDULED" || nextStatus === "READY"
@@ -85,6 +103,16 @@ export async function DELETE(
   if (denied) return denied;
 
   const { id } = await context.params;
+  const existing = await prisma.publishJob.findUnique({
+    where: { id },
+    select: { id: true, status: true },
+  });
+  if (existing?.status === "PROCESSING") {
+    return NextResponse.json(
+      { error: "Cannot delete a job while it is actively uploading." },
+      { status: 409 }
+    );
+  }
   await prisma.publishJob.delete({ where: { id } }).catch(() => null);
   return NextResponse.json({ ok: true });
 }

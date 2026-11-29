@@ -11,9 +11,7 @@ const envSchema = z.object({
   HUBZ_PROJECTS_ROOT: z
     .string()
     .min(1)
-    .default(
-      "C:/Users/habdinn/Documents/hubz-video/projects,C:/Users/habdinn/Documents/hubz-video/claude-code-video-toolkit/projects"
-    ),
+    .default("./projects"),
   MAX_UPLOAD_MB: z.coerce.number().int().positive().default(1024),
   TOKEN_ENCRYPTION_KEY_BASE64: z.string().default(""),
   MEDIA_SIGNING_SECRET: z.string().default(""),
@@ -50,6 +48,10 @@ export function getEnv(): AppEnv {
     cachedEnv = envSchema.parse(process.env);
   }
   return cachedEnv;
+}
+
+export function resetEnvCacheForTests(): void {
+  cachedEnv = null;
 }
 
 export function getMediaRoot(): string {

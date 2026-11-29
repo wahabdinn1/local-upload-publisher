@@ -1,12 +1,10 @@
 import { NextResponse } from "next/server";
-import { isAuthenticated } from "@/lib/auth";
+import { requireApiAuth } from "@/lib/auth";
 import { syncAllPublishedMetrics } from "@/server/analytics/sync";
 
 export async function POST() {
-  const authed = await isAuthenticated();
-  if (!authed) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
+  const denied = await requireApiAuth();
+  if (denied) return denied;
 
   try {
     const summary = await syncAllPublishedMetrics();

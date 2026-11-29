@@ -1,17 +1,78 @@
 import { getEnv } from "@/lib/env";
+import { fetchWithTimeout } from "@/lib/http";
 import { getValidGoogleAccessToken } from "@/lib/oauth/google";
 import { getValidMetaAccountToken } from "@/lib/oauth/meta";
+import { getValidTikTokAccessToken } from "@/lib/oauth/tiktok";
 import { prisma } from "@/lib/prisma";
+import { resolveVideoDisplayTitle } from "@/lib/video-title";
 import {
+  type AnalyticsJobInput,
   type AnalyticsPlatform,
+  extractTikTokVideoId,
   type MetricValues,
   parseFacebookVideoMetrics,
   parseInstagramMediaMetrics,
+  parseTikTokVideoMetrics,
   parseYouTubeVideoStatistics,
   toJakartaDateKey,
 } from "./metrics";
 
+export async function loadPublishedAnalyticsJobs(): Promise<AnalyticsJobInput[]> {
+  const publishedJobs = await prisma.publishJob.findMany({
+    where: {
+      status: "PUBLISHED",
+      platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"] },
+    },
+    orderBy: { scheduledAtUtc: "desc" },
+    include: {
+      video: {
+        select: {
+          id: true,
+          originalName: true,
+          sourceProjectSlug: true,
+          importedKitJson: true,
+          thumbnail9x16Path: true,
+          durationMs: true,
+        },
+      },
+      metricSnapshots: {
+        orderBy: { dateKey: "asc" },
+      },
+    },
+  });
+
+  return publishedJobs.map((job) => ({
+    jobId: job.id,
+    videoId: job.video.id,
+    videoLabel: job.video.sourceProjectSlug || job.video.originalName,
+    videoTitle: resolveVideoDisplayTitle({
+      jobTitle: job.title,
+      metadataJson: job.video.importedKitJson,
+      sourceProjectSlug: job.video.sourceProjectSlug,
+      originalName: job.video.originalName,
+    }),
+    thumbnail9x16Path: job.video.thumbnail9x16Path,
+    durationMs: job.video.durationMs,
+    platform: job.platform as AnalyticsPlatform,
+    publishedUrl: job.publishedUrl,
+    publishedAtIso: job.scheduledAtUtc.toISOString(),
+    snapshots: job.metricSnapshots.map((snap) => ({
+      dateKey: snap.dateKey,
+      views: snap.views,
+      likes: snap.likes,
+      comments: snap.comments,
+      shares: snap.shares,
+      saves: snap.saves,
+      reach: snap.reach,
+    })),
+  }));
+}
+
 const YT_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos";
+const TIKTOK_VIDEO_FIELDS =
+  "id,title,video_description,create_time,share_url,view_count,like_count,comment_count,share_count";
+const TIKTOK_VIDEO_QUERY_URL = `https://open.tiktokapis.com/v2/video/query/?fields=${encodeURIComponent(TIKTOK_VIDEO_FIELDS)}`;
+const TIKTOK_VIDEO_LIST_URL = `https://open.tiktokapis.com/v2/video/list/?fields=${encodeURIComponent(TIKTOK_VIDEO_FIELDS)}`;
 
 export type AnalyticsSyncResult = {
   syncedJobs: number;
@@ -74,21 +135,24 @@ export async function syncAllPublishedMetrics(opts?: {
   const jobs = await prisma.publishJob.findMany({
     where: {
       status: "PUBLISHED",
-      remotePostId: { not: null },
-      platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM"] },
+      OR: [{ remotePostId: { not: null } }, { publishedUrl: { not: null } }],
+      platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"] },
     },
     select: {
       id: true,
       platform: true,
       accountId: true,
       remotePostId: true,
+      publishedUrl: true,
+      caption: true,
+      updatedAt: true,
     },
   });
 
   const result: AnalyticsSyncResult = {
     syncedJobs: 0,
     failedJobs: 0,
-    byPlatform: { YOUTUBE: 0, FACEBOOK: 0, INSTAGRAM: 0 },
+    byPlatform: { YOUTUBE: 0, FACEBOOK: 0, INSTAGRAM: 0, TIKTOK: 0 },
     instagramInsightsLimited: false,
     syncedAt: now.toISOString(),
     errors: [],
@@ -101,7 +165,10 @@ export async function syncAllPublishedMetrics(opts?: {
 
   // Fallback accounts per platform when a historical job has null accountId
   const connectedAccounts = await prisma.connectedAccount.findMany({
-    where: { status: "CONNECTED", platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM"] } },
+    where: {
+      status: "CONNECTED",
+      platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"] },
+    },
     orderBy: { updatedAt: "desc" },
     select: { id: true, platform: true },
   });
@@ -132,7 +199,7 @@ export async function syncAllPublishedMetrics(opts?: {
       for (let i = 0; i < accountJobs.length; i += 50) {
         const batch = accountJobs.slice(i, i + 50);
         const ids = batch.map((j) => j.remotePostId!).join(",");
-        const res = await fetch(
+        const res = await fetchWithTimeout(
           `${YT_VIDEOS_URL}?part=statistics&id=${encodeURIComponent(ids)}`,
           { headers: { Authorization: `Bearer ${accessToken}` } }
         );
@@ -197,7 +264,7 @@ export async function syncAllPublishedMetrics(opts?: {
       nodeUrl.searchParams.set("fields", "views,likes.summary(true),comments.summary(true)");
       nodeUrl.searchParams.set("access_token", token);
 
-      const nodeRes = await fetch(nodeUrl.toString());
+      const nodeRes = await fetchWithTimeout(nodeUrl.toString());
       const nodeData = (await nodeRes.json().catch(() => ({}))) as {
         views?: number;
         likes?: { summary?: { total_count?: number } };
@@ -221,7 +288,7 @@ export async function syncAllPublishedMetrics(opts?: {
       );
       insUrl.searchParams.set("metric", "total_video_views,post_reach");
       insUrl.searchParams.set("access_token", token);
-      const insRes = await fetch(insUrl.toString()).catch(() => null);
+      const insRes = await fetchWithTimeout(insUrl.toString()).catch(() => null);
       if (insRes?.ok) {
         insightsData = (await insRes.json().catch(() => null)) as typeof insightsData;
       }
@@ -260,7 +327,7 @@ export async function syncAllPublishedMetrics(opts?: {
       );
       mediaUrl.searchParams.set("fields", "like_count,comments_count");
       mediaUrl.searchParams.set("access_token", token);
-      const mediaRes = await fetch(mediaUrl.toString());
+      const mediaRes = await fetchWithTimeout(mediaUrl.toString());
       const mediaData = (await mediaRes.json().catch(() => ({}))) as {
         like_count?: number;
         comments_count?: number;
@@ -289,7 +356,7 @@ export async function syncAllPublishedMetrics(opts?: {
       );
       insUrl.searchParams.set("metric", "views,reach,saved,shares");
       insUrl.searchParams.set("access_token", token);
-      const insRes = await fetch(insUrl.toString()).catch(() => null);
+      const insRes = await fetchWithTimeout(insUrl.toString()).catch(() => null);
       if (insRes) {
         const parsed = (await insRes.json().catch(() => null)) as IgInsightsResponse | null;
         if (insRes.ok && parsed && !parsed.error) {
@@ -307,6 +374,153 @@ export async function syncAllPublishedMetrics(opts?: {
       result.failedJobs += 1;
       result.errors.push(
         `Instagram sync error: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  // 4. TikTok (Display API v2 /v2/video/query/ + /v2/video/list/ when video.list scope is granted)
+  type TikTokVideoItem = {
+    id?: string;
+    title?: string;
+    video_description?: string;
+    create_time?: number;
+    share_url?: string;
+    view_count?: number;
+    like_count?: number;
+    comment_count?: number;
+    share_count?: number;
+  };
+  const ttByAccount = new Map<string, typeof jobs>();
+  for (const job of jobs) {
+    if (job.platform !== "TIKTOK") continue;
+    const accId = job.accountId ?? fallbackByPlatform.get("TIKTOK");
+    if (!accId) continue;
+    const list = ttByAccount.get(accId) ?? [];
+    list.push(job);
+    ttByAccount.set(accId, list);
+  }
+
+  for (const [accountId, accountJobs] of ttByAccount.entries()) {
+    try {
+      const { accessToken, scopes } = await getValidTikTokAccessToken(accountId);
+      if (!scopes.includes("video.list")) {
+        continue;
+      }
+
+      const knownIdJobs: Array<{ job: (typeof accountJobs)[number]; videoId: string }> = [];
+      const unmappedJobs: Array<(typeof accountJobs)[number]> = [];
+      for (const job of accountJobs) {
+        const videoId = extractTikTokVideoId(job.remotePostId, job.publishedUrl);
+        if (videoId) {
+          knownIdJobs.push({ job, videoId });
+        } else {
+          unmappedJobs.push(job);
+        }
+      }
+
+      for (let i = 0; i < knownIdJobs.length; i += 20) {
+        const batch = knownIdJobs.slice(i, i + 20);
+        const res = await fetchWithTimeout(TIKTOK_VIDEO_QUERY_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json; charset=UTF-8",
+          },
+          body: JSON.stringify({
+            filters: { video_ids: batch.map((b) => b.videoId) },
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          data?: { videos?: TikTokVideoItem[] };
+          error?: { code?: string; message?: string };
+        };
+        if (!res.ok || (data.error?.code && data.error.code !== "ok")) {
+          result.failedJobs += batch.length;
+          result.errors.push(
+            `TikTok video query failed: ${data.error?.message ?? `HTTP ${res.status}`}`
+          );
+          continue;
+        }
+        const byId = new Map(
+          (data.data?.videos ?? []).filter((v) => Boolean(v.id)).map((v) => [v.id!, v])
+        );
+        for (const { job, videoId } of batch) {
+          const item = byId.get(videoId);
+          if (!item) continue;
+          const metrics = parseTikTokVideoMetrics(item);
+          await upsertSnapshot(job.id, dateKey, metrics, now);
+          if (!job.publishedUrl && item.share_url) {
+            await prisma.publishJob
+              .update({
+                where: { id: job.id },
+                data: { publishedUrl: item.share_url, remotePostId: item.id ?? job.remotePostId },
+              })
+              .catch(() => null);
+          }
+          result.syncedJobs += 1;
+          result.byPlatform.TIKTOK += 1;
+        }
+      }
+
+      if (unmappedJobs.length > 0) {
+        const listRes = await fetchWithTimeout(TIKTOK_VIDEO_LIST_URL, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json; charset=UTF-8",
+          },
+          body: JSON.stringify({ max_count: 20 }),
+        });
+        const listData = (await listRes.json().catch(() => ({}))) as {
+          data?: { videos?: TikTokVideoItem[] };
+          error?: { code?: string; message?: string };
+        };
+        if (listRes.ok && (!listData.error?.code || listData.error.code === "ok")) {
+          const videos = listData.data?.videos ?? [];
+          const usedVideoIds = new Set(knownIdJobs.map((k) => k.videoId));
+          const normalizePrefix = (s: string) =>
+            s.toLowerCase().replace(/\s+/g, " ").trim().slice(0, 28);
+
+          for (const job of unmappedJobs) {
+            const targetPrefix = normalizePrefix(job.caption || "");
+            const jobSec = Math.floor(job.updatedAt.getTime() / 1000);
+            const matched =
+              videos.find((v) => {
+                if (!v.id || usedVideoIds.has(v.id)) return false;
+                const candidate = normalizePrefix(v.video_description || v.title || "");
+                return Boolean(targetPrefix && candidate && candidate.startsWith(targetPrefix));
+              }) ??
+              videos.find(
+                (v) =>
+                  Boolean(v.id) &&
+                  !usedVideoIds.has(v.id!) &&
+                  typeof v.create_time === "number" &&
+                  Math.abs(v.create_time - jobSec) <= 30 * 60
+              );
+            if (!matched?.id) continue;
+            usedVideoIds.add(matched.id);
+            const metrics = parseTikTokVideoMetrics(matched);
+            await upsertSnapshot(job.id, dateKey, metrics, now);
+            await prisma.publishJob
+              .update({
+                where: { id: job.id },
+                data: {
+                  remotePostId: matched.id,
+                  ...(matched.share_url && !job.publishedUrl
+                    ? { publishedUrl: matched.share_url }
+                    : {}),
+                },
+              })
+              .catch(() => null);
+            result.syncedJobs += 1;
+            result.byPlatform.TIKTOK += 1;
+          }
+        }
+      }
+    } catch (err) {
+      result.failedJobs += accountJobs.length;
+      result.errors.push(
+        `TikTok sync error: ${err instanceof Error ? err.message : String(err)}`
       );
     }
   }

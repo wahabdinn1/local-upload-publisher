@@ -269,7 +269,7 @@ function SidebarTrigger({
       data-slot="sidebar-trigger"
       variant="noShadow"
       size="icon"
-      className={cn("size-7", className)}
+      className={cn("size-7 max-md:size-9", className)}
       onClick={(event) => {
         onClick?.(event)
         toggleSidebar()

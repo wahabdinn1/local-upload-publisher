@@ -12,23 +12,23 @@ import { Label } from "@/components/ui/label";
 const CHANNEL_CAPABILITIES = [
   {
     platform: "YOUTUBE",
-    detail: "Native publishAt scheduling",
+    detail: "Scheduled YouTube Shorts",
     spec: "Up to 180s Shorts",
   },
   {
     platform: "FACEBOOK",
-    detail: "Native Reels & Page Video fallback",
+    detail: "Reels & long-form Page Video",
     spec: "3–90s Reels / >90s Video",
   },
   {
     platform: "INSTAGRAM",
-    detail: "Resumable binary upload (rupload)",
+    detail: "Direct Instagram Reels upload",
     spec: "3s–15m Reels",
   },
   {
     platform: "TIKTOK",
-    detail: "Assisted Web Scheduler kit",
-    spec: "1-click copy caption",
+    detail: "Direct Post & Inbox Drafts",
+    spec: "Caption & cover ready",
   },
 ];
 
@@ -113,10 +113,10 @@ export default function LoginPage() {
         <div className="flex flex-wrap items-center gap-3 text-xs font-bold">
           <span className="pill-neutral inline-flex items-center gap-1.5 rounded-base px-2.5 py-1">
             <ShieldCheck className="size-3.5" aria-hidden="true" />
-            Local SQLite WAL
+            Local-first storage
           </span>
           <span className="pill-neutral rounded-base px-2.5 py-1">
-            AES-256-GCM vault
+            Encrypted credentials
           </span>
           <span className="pill-neutral rounded-base px-2.5 py-1">
             Asia/Jakarta (WIB)
@@ -137,11 +137,7 @@ export default function LoginPage() {
               <span>Sign in to studio</span>
             </h2>
             <p className="text-sm text-muted-foreground">
-              Enter the local password configured in{" "}
-              <code className="rounded-base border border-border bg-background px-1.5 py-0.5 font-mono text-xs font-bold text-foreground">
-                APP_ACCESS_PASSWORD
-              </code>
-              .
+              Enter your local studio password to access your publishing workspace.
             </p>
           </div>
 

@@ -57,11 +57,13 @@ test("resolvePlatformDraftCopy routes distinct titles, captions, and hashtags pe
     youtubeCaption: "YT Description",
     facebookCaption: "FB Reels Caption",
     instagramCaption: "IG Reels Caption",
+    tiktokCaption: "TT Search Caption",
   };
   const kit = {
     youtubeHashtags: ["#Shorts", "#YT"],
     facebookHashtags: ["#FBReels"],
     instagramHashtags: ["#IGReels"],
+    tiktokHashtags: ["#tiktokniche", "#kisahnabi"],
     socialHashtags: ["#Legacy"],
   };
 
@@ -80,15 +82,22 @@ test("resolvePlatformDraftCopy routes distinct titles, captions, and hashtags pe
     caption: "IG Reels Caption",
     hashtags: "#IGReels",
   });
+  assert.deepEqual(resolvePlatformDraftCopy(draft, kit, "TIKTOK"), {
+    title: null,
+    caption: "TT Search Caption",
+    hashtags: "#tiktokniche #kisahnabi",
+  });
 
   const legacyKit = {
     youtubeHashtags: ["#Shorts"],
     facebookHashtags: [],
     instagramHashtags: [],
+    tiktokHashtags: [],
     socialHashtags: ["#SharedTag"],
   };
   assert.equal(resolvePlatformDraftCopy(draft, legacyKit, "FACEBOOK").hashtags, "#SharedTag");
   assert.equal(resolvePlatformDraftCopy(draft, legacyKit, "INSTAGRAM").hashtags, "#SharedTag");
+  assert.equal(resolvePlatformDraftCopy(draft, legacyKit, "TIKTOK").hashtags, "#SharedTag");
 });
 
 test("applyVariantToInstagramCaption prepends once and replaces when switching variants", () => {

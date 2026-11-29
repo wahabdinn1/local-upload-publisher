@@ -68,6 +68,7 @@ export async function GET() {
     jobs: jobs.map((j) => ({
       id: j.id,
       platform: j.platform,
+      accountId: j.accountId,
       status: j.status,
       title: j.title,
       caption: j.caption,

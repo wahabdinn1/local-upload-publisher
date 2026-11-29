@@ -1,8 +1,14 @@
-import crypto from "node:crypto";
-import { createHmacSignature, decryptSecret, encryptSecret, verifyHmacSignature } from "@/lib/crypto";
+import { decryptSecret, encryptSecret } from "@/lib/crypto";
 import { getEnv } from "@/lib/env";
-import type { OAuthFlowMode } from "@/lib/oauth/google";
+import { fetchWithTimeout } from "@/lib/http";
 import { prisma } from "@/lib/prisma";
+import { safeJsonParse } from "@/lib/utils";
+import {
+  createSignedOAuthState,
+  type OAuthFlowMode,
+  readSignedOAuthMode,
+  verifySignedOAuthState,
+} from "./shared";
 
 export const META_OAUTH_STATE_COOKIE = "hubz_meta_oauth_state";
 
@@ -32,50 +38,29 @@ export function createMetaOAuthStatePayload(mode: OAuthFlowMode = "redirect"): {
   state: string;
   cookieValue: string;
 } {
-  const state = crypto.randomBytes(24).toString("base64url");
-  const issuedAt = Math.floor(Date.now() / 1000);
-  const raw = `${state}.${issuedAt}.${mode}`;
-  const sig = createHmacSignature(`meta-oauth:${raw}`);
-  return {
-    state,
-    cookieValue: `${raw}.${sig}`,
-  };
+  const { state, cookieValue } = createSignedOAuthState({
+    namespace: "meta-oauth",
+    mode,
+  });
+  return { state, cookieValue };
 }
 
 export function readMetaOAuthModeFromCookie(cookieValue: string | undefined): OAuthFlowMode {
-  if (!cookieValue) return "redirect";
-  const parts = cookieValue.split(".");
-  return parts.length === 4 && parts[2] === "popup" ? "popup" : "redirect";
+  return readSignedOAuthMode(cookieValue, false);
 }
 
 export function verifyMetaOAuthStateCookie(
   cookieValue: string | undefined,
   returnedState: string | null
 ): { ok: true; mode: OAuthFlowMode } | { ok: false; reason: string } {
-  if (!cookieValue || !returnedState) {
-    return { ok: false, reason: "Missing Meta OAuth state parameter or session cookie." };
-  }
-  const parts = cookieValue.split(".");
-  if (parts.length !== 4) {
-    return { ok: false, reason: "Malformed Meta OAuth state cookie." };
-  }
-  const [expectedState, issuedAtRaw, modeRaw, sig] = parts;
-  const mode: OAuthFlowMode = modeRaw === "popup" ? "popup" : "redirect";
-  const raw = `${expectedState}.${issuedAtRaw}.${modeRaw}`;
-  if (!verifyHmacSignature(`meta-oauth:${raw}`, sig)) {
-    return { ok: false, reason: "Invalid Meta OAuth state signature." };
-  }
-  const issuedAt = Number(issuedAtRaw);
-  const ageSec = Math.floor(Date.now() / 1000) - issuedAt;
-  if (!Number.isFinite(issuedAt) || ageSec < 0 || ageSec > 600) {
-    return { ok: false, reason: "Meta OAuth state expired (10 minute limit). Please try again." };
-  }
-  const a = Buffer.from(expectedState);
-  const b = Buffer.from(returnedState);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-    return { ok: false, reason: "Meta OAuth state mismatch (possible CSRF)." };
-  }
-  return { ok: true, mode };
+  const res = verifySignedOAuthState({
+    namespace: "meta-oauth",
+    providerLabel: "Meta",
+    cookieValue,
+    returnedState,
+    hasPkce: false,
+  });
+  return res.ok ? { ok: true, mode: res.mode } : res;
 }
 
 export function buildMetaAuthorizeUrl(opts: {
@@ -137,7 +122,7 @@ export async function exchangeMetaAuthCodeForLongLivedUserToken(
     redirect_uri: env.META_REDIRECT_URI,
     code,
   });
-  const shortRes = await fetch(`${base}?${shortParams.toString()}`);
+  const shortRes = await fetchWithTimeout(`${base}?${shortParams.toString()}`);
   const shortData = (await shortRes.json().catch(() => ({}))) as MetaTokenResponse;
   if (!shortRes.ok || !shortData.access_token) {
     throw new Error(
@@ -152,7 +137,7 @@ export async function exchangeMetaAuthCodeForLongLivedUserToken(
     client_secret: env.META_APP_SECRET,
     fb_exchange_token: shortData.access_token,
   });
-  const longRes = await fetch(`${base}?${longParams.toString()}`);
+  const longRes = await fetchWithTimeout(`${base}?${longParams.toString()}`);
   const longData = (await longRes.json().catch(() => ({}))) as MetaTokenResponse;
   if (!longRes.ok || !longData.access_token) {
     // Fall back to short-lived token if Meta already returned a long-lived token
@@ -230,7 +215,7 @@ export async function fetchMetaGrantedScopes(
   const env = getEnv();
   const url = new URL(`https://graph.facebook.com/${env.META_GRAPH_API_VERSION}/me/permissions`);
   url.searchParams.set("access_token", longLivedUserToken);
-  const res = await fetch(url.toString()).catch(() => null);
+  const res = await fetchWithTimeout(url.toString()).catch(() => null);
   if (!res?.ok) return [...META_CORE_SCOPES];
   const data = (await res.json().catch(() => ({}))) as {
     data?: Array<{ permission?: string; status?: string }>;
@@ -251,7 +236,7 @@ export async function fetchMetaPagesAndInstagram(
   url.searchParams.set("limit", "50");
   url.searchParams.set("access_token", longLivedUserToken);
 
-  const res = await fetch(url.toString());
+  const res = await fetchWithTimeout(url.toString());
   const data = (await res.json().catch(() => ({}))) as RawMetaPagesPayload;
   if (!res.ok) {
     throw new Error(
@@ -397,9 +382,7 @@ export async function getValidMetaAccountToken(
     );
   }
 
-  const capabilities = account.capabilitiesJson
-    ? (JSON.parse(account.capabilitiesJson) as Record<string, unknown>)
-    : {};
+  const capabilities = safeJsonParse<Record<string, unknown>>(account.capabilitiesJson) ?? {};
 
   return {
     accessToken: decryptSecret(account.tokenCiphertext),

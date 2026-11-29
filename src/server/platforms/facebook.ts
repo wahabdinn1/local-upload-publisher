@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import { getEnv } from "@/lib/env";
+import { fetchWithTimeout, UPLOAD_CHUNK_TIMEOUT_MS } from "@/lib/http";
 import { getValidMetaAccountToken, markMetaAccountReauthRequired } from "@/lib/oauth/meta";
 import { prisma } from "@/lib/prisma";
+import { PlatformApiError } from "../publishing/retry";
 import { validateForPlatform } from "../publishing/validation";
 import {
   classifyMetaGraphError,
@@ -144,12 +146,22 @@ async function publishFacebookReel(opts: {
       accessToken,
       graphVersion,
     });
-    startOffset = probe.bytesTransferred;
-    uploadComplete = probe.uploadComplete;
+    if (probe.expired) {
+      session = null;
+      await prisma.publishJob
+        .update({
+          where: { id: input.jobId },
+          data: { remoteContainerId: null },
+        })
+        .catch(() => null);
+    } else {
+      startOffset = probe.bytesTransferred;
+      uploadComplete = probe.uploadComplete;
+    }
   }
 
   if (!session) {
-    const startRes = await fetch(endpoint, {
+    const startRes = await fetchWithTimeout(endpoint, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -184,17 +196,37 @@ async function publishFacebookReel(opts: {
   }
 
   if (!uploadComplete) {
-    await uploadFileToMetaRupload({
-      uploadUrl: session.uploadUrl,
-      filePath: input.filePath,
-      totalBytes: fileSize,
-      startOffset,
-      accessToken,
-      onProgress: (bytesUploaded, bytesPerSec) => {
-        const pct = fileSize > 0 ? 5 + (bytesUploaded / fileSize) * 85 : 90;
-        return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
-      },
-    });
+    try {
+      await uploadFileToMetaRupload({
+        uploadUrl: session.uploadUrl,
+        filePath: input.filePath,
+        totalBytes: fileSize,
+        startOffset,
+        accessToken,
+        onProgress: (bytesUploaded, bytesPerSec) => {
+          const pct = fileSize > 0 ? 5 + (bytesUploaded / fileSize) * 85 : 90;
+          return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
+        },
+      });
+    } catch (err) {
+      // Clear stale saved session on 404/410 or offset mismatch so the next retry creates a fresh session
+      const code = err instanceof Error && "code" in err ? String(err.code) : "";
+      const httpStatus =
+        err instanceof Error && "httpStatus" in err ? Number(err.httpStatus) : 0;
+      if (
+        httpStatus === 404 ||
+        httpStatus === 410 ||
+        code === "META_RUPLOAD_OFFSETINVALIDERROR"
+      ) {
+        await prisma.publishJob
+          .update({
+            where: { id: input.jobId },
+            data: { remoteContainerId: null },
+          })
+          .catch(() => null);
+      }
+      throw err;
+    }
   }
 
   await emitProgress("FINALIZING", fileSize, 0, 94);
@@ -207,7 +239,7 @@ async function publishFacebookReel(opts: {
     scheduledAt: input.scheduledAt,
   });
 
-  const finishRes = await fetch(endpoint, {
+  const finishRes = await fetchWithTimeout(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -275,7 +307,7 @@ async function publishFacebookPageVideo(opts: {
   startForm.set("upload_phase", "start");
   startForm.set("file_size", String(fileSize));
 
-  const startRes = await fetch(endpoint, { method: "POST", body: startForm });
+  const startRes = await fetchWithTimeout(endpoint, { method: "POST", body: startForm });
   const startData = (await startRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
     upload_session_id?: string;
     video_id?: string;
@@ -323,12 +355,20 @@ async function publishFacebookPageVideo(opts: {
         "chunk.mp4"
       );
 
-      const transferRes = await fetch(endpoint, { method: "POST", body: transferForm });
+      const transferRes = await fetchWithTimeout(
+        endpoint,
+        { method: "POST", body: transferForm },
+        UPLOAD_CHUNK_TIMEOUT_MS
+      );
       const transferData = (await transferRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
         start_offset?: string | number;
         end_offset?: string | number;
       };
       if (!transferRes.ok || transferData.error) {
+        const classified = classifyMetaGraphError(transferRes.status, transferData);
+        if (classified.isAuthExpired && input.accountId) {
+          await markMetaAccountReauthRequired(input.accountId);
+        }
         throwMetaGraphError(
           transferRes.status,
           transferData,
@@ -373,11 +413,15 @@ async function publishFacebookPageVideo(opts: {
     finishForm.set("scheduled_publish_time", String(finishParams.scheduled_publish_time));
   }
 
-  const finishRes = await fetch(endpoint, { method: "POST", body: finishForm });
+  const finishRes = await fetchWithTimeout(endpoint, { method: "POST", body: finishForm });
   const finishData = (await finishRes.json().catch(() => ({}))) as MetaGraphErrorPayload & {
     success?: boolean;
   };
   if (!finishRes.ok || finishData.error) {
+    const classified = classifyMetaGraphError(finishRes.status, finishData);
+    if (classified.isAuthExpired && input.accountId) {
+      await markMetaAccountReauthRequired(input.accountId);
+    }
     throwMetaGraphError(finishRes.status, finishData, "Facebook Page Video finish phase failed");
   }
 
@@ -430,7 +474,7 @@ export async function syncFacebookScheduledJobs(): Promise<{
       );
       url.searchParams.set("fields", "published,created_time,status");
       url.searchParams.set("access_token", accessToken);
-      const res = await fetch(url.toString());
+      const res = await fetchWithTimeout(url.toString());
       if (!res.ok) continue;
       checked += 1;
       const data = (await res.json().catch(() => ({}))) as {
@@ -476,10 +520,18 @@ export const facebookAdapter: PlatformAdapter = {
   async publishOrSchedule(input: PublishInput): Promise<PublishResult> {
     const issues = this.validate(input).filter((i) => i.level === "error");
     if (issues.length > 0) {
-      throw new Error(issues[0].message);
+      throw new PlatformApiError({
+        message: issues.map((i) => i.message).join(" "),
+        code: "VALIDATION_ERROR",
+        retryable: false,
+      });
     }
     if (!input.accountId) {
-      throw new Error("Facebook job has no connected Page. Connect Meta in Accounts first.");
+      throw new PlatformApiError({
+        message: "Facebook job has no connected Page. Connect Meta in Accounts first.",
+        code: "NO_CONNECTED_ACCOUNT",
+        retryable: false,
+      });
     }
 
     const { accessToken, platformAccountId: pageId } = await getValidMetaAccountToken(

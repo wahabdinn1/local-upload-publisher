@@ -60,6 +60,8 @@ test("parseHubzMetadataMarkdown extracts titles, captions, tags, attribution, an
   assert.match(kit.youtubeCaption, /menolak mencampur susu/);
   assert.deepEqual(kit.youtubeHashtags, ["#KisahIslami", "#UmarBinKhattab", "#Shorts"]);
   assert.match(kit.socialCaption, /Khalifah Umar terdiam/);
+  assert.match(kit.tiktokCaption, /Khalifah Umar terdiam/);
+  assert.deepEqual(kit.tiktokHashtags, ["#KisahIslami", "#SejarahIslam"]);
   assert.deepEqual(kit.youtubeTags, [
     "kisah gadis penjual susu",
     "kisah umar bin khattab",
@@ -236,6 +238,14 @@ Di depan lautan lepas, di belakang pasukan berkuda.
 Di titik paling terjepit, kalimat apa yang paling menguatkan hatimu?
 \`\`\`
 
+### TikTok (\`tiktok-video-publishing\`)
+\`\`\`text
+Kisah Nabi Musa AS membelah Laut Merah saat terjepit pasukan Firaun.
+
+#kisahnabimusa #lautmerah #kisahnabi
+\`\`\`
+- **Publish config (REACH):** Privacy: \`Public\` | Comments/Duet/Stitch: \`ON\`
+
 ---
 
 ## 4. Pinned Comment
@@ -262,5 +272,8 @@ Di titik paling terjepit, kalimat apa yang paling menguatkan hatimu?
     "Di titik paling terjepit, kalimat apa yang paling menguatkan hatimu?"
   );
   assert.deepEqual(kit.facebookHashtags, []);
+  assert.match(kit.tiktokCaption, /membelah Laut Merah saat terjepit pasukan Firaun/);
+  assert.doesNotMatch(kit.tiktokCaption, /Publish config/);
+  assert.deepEqual(kit.tiktokHashtags, ["#kisahnabimusa", "#lautmerah", "#kisahnabi"]);
   assert.match(kit.pinnedComment, /Tuhanku bersamaku/);
 });

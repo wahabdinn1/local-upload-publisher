@@ -12,18 +12,44 @@ export async function DELETE(
   if (denied) return denied;
 
   const { id } = await context.params;
-  const video = await prisma.video.findUnique({ where: { id } });
-  if (!video) {
-    return NextResponse.json({ error: "Video tidak ditemukan." }, { status: 404 });
+  const result = await prisma.$transaction(async (tx) => {
+    const video = await tx.video.findUnique({
+      where: { id },
+      include: {
+        jobs: {
+          where: { status: "PROCESSING" },
+          select: { id: true },
+          take: 1,
+        },
+      },
+    });
+    if (!video) {
+      return { status: "not_found" as const };
+    }
+    if (video.jobs.length > 0) {
+      return { status: "processing" as const };
+    }
+    await tx.video.delete({ where: { id } });
+    return { status: "deleted" as const, video };
+  });
+
+  if (result.status === "not_found") {
+    return NextResponse.json({ error: "Video not found." }, { status: 404 });
+  }
+  if (result.status === "processing") {
+    return NextResponse.json(
+      { error: "Cannot delete this video while an upload is in progress." },
+      { status: 409 }
+    );
   }
 
-  await prisma.video.delete({ where: { id } });
-
+  const { video } = result;
   for (const rel of [
     video.storagePath,
     video.thumbnail9x16Path,
     video.thumbnail16x9Path,
     video.subtitlePath,
+    `derivatives/ig-hd-${video.id}.mp4`,
   ]) {
     if (!rel) continue;
     try {

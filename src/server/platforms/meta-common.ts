@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { DEFAULT_API_TIMEOUT_MS, fetchWithTimeout } from "@/lib/http";
 import { PlatformApiError } from "../publishing/retry";
 
 export type MetaGraphErrorPayload = {
@@ -107,6 +108,7 @@ export type MetaRuploadProbe = {
   bytesTransferred: number;
   uploadComplete: boolean;
   statusCode: string | null;
+  expired: boolean;
 };
 
 export async function probeMetaRuploadProgress(opts: {
@@ -120,9 +122,14 @@ export async function probeMetaRuploadProgress(opts: {
   url.searchParams.set("fields", "status,status_code");
   url.searchParams.set("access_token", opts.accessToken);
 
-  const res = await fetchImpl(url.toString());
+  const res = await fetchWithTimeout(url.toString(), undefined, DEFAULT_API_TIMEOUT_MS, fetchImpl);
   if (!res.ok) {
-    return { bytesTransferred: 0, uploadComplete: false, statusCode: null };
+    return {
+      bytesTransferred: 0,
+      uploadComplete: false,
+      statusCode: null,
+      expired: res.status === 400 || res.status === 404 || res.status === 410,
+    };
   }
 
   const data = (await res.json().catch(() => ({}))) as {
@@ -150,10 +157,14 @@ export async function probeMetaRuploadProgress(opts: {
     data.status_code === "FINISHED" ||
     data.status_code === "PUBLISHED";
 
+  const expired =
+    data.status_code === "EXPIRED" || data.status?.video_status === "expired";
+
   return {
     bytesTransferred,
     uploadComplete,
     statusCode: data.status_code ?? null,
+    expired,
   };
 }
 

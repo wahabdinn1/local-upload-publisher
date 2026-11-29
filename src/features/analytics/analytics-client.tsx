@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
@@ -12,31 +12,27 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
-  Eye,
   Film,
   GitCompareArrows,
-  Heart,
   Info,
-  MessageSquare,
   RefreshCw,
   Search,
+  TrendingDown,
   TrendingUp,
-  X,
 } from "lucide-react";
 import {
   Area,
   AreaChart,
-  Bar,
-  BarChart,
   CartesianGrid,
   Cell,
-  LabelList,
+  Pie,
+  PieChart,
   XAxis,
   YAxis,
 } from "recharts";
+import { KpiSparkline } from "@/components/kpi-sparkline";
 import { PlatformBadge } from "@/components/platform-badge";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   type ChartConfig,
   ChartContainer,
@@ -68,9 +64,9 @@ import {
   type AnalyticsJobInput,
   type AnalyticsPlatform,
   buildPaginationItems,
-  buildVideoComparisonDataset,
-  type CompareMetricKey,
+  computeEngagementRate,
   type DailySeriesPoint,
+  formatCompactNumber,
   groupDailySeriesByGranularity,
   type PlatformAggregate,
   toJakartaDateKey,
@@ -85,6 +81,7 @@ const PLATFORM_TABS: Array<{ id: PlatformFilter; label: string }> = [
   { id: "YOUTUBE", label: "YouTube" },
   { id: "FACEBOOK", label: "Facebook" },
   { id: "INSTAGRAM", label: "Instagram" },
+  { id: "TIKTOK", label: "TikTok" },
 ];
 
 const RANGE_TABS: Array<{ id: DateRangeFilter; label: string }> = [
@@ -99,28 +96,18 @@ const GRANULARITY_TABS: Array<{ id: TrendGranularity; label: string }> = [
   { id: "monthly", label: "Monthly" },
 ];
 
-const COMPARE_METRIC_TABS: Array<{ id: CompareMetricKey; label: string }> = [
-  { id: "views", label: "Views" },
-  { id: "likes", label: "Likes" },
-  { id: "comments", label: "Comments" },
-  { id: "engagementRate", label: "Eng. %" },
-];
-
-function formatCompareValue(value: number, metric: CompareMetricKey): string {
-  if (metric === "engagementRate") return `${value.toFixed(1)}%`;
-  return formatCompactNumber(value);
-}
-
 const PLATFORM_BAR_COLORS: Record<AnalyticsPlatform, string> = {
   YOUTUBE: "var(--brand-yt-bg)",
   FACEBOOK: "var(--brand-fb-bg)",
   INSTAGRAM: "var(--brand-ig-bg)",
+  TIKTOK: "var(--brand-tt-bg)",
 };
 
 const PLATFORM_LABELS: Record<AnalyticsPlatform, string> = {
   YOUTUBE: "YouTube",
   FACEBOOK: "Facebook",
   INSTAGRAM: "Instagram",
+  TIKTOK: "TikTok",
 };
 
 type SortField =
@@ -135,12 +122,6 @@ const PAGE_SIZE_LABELS: Record<string, string> = {
   "25": "25 / page",
   "50": "50 / page",
 };
-
-function formatCompactNumber(value: number): string {
-  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
-  if (value >= 10_000) return `${(value / 1_000).toFixed(1)}K`;
-  return new Intl.NumberFormat("en-US").format(value);
-}
 
 function formatViewsPerDay(value: number): string {
   if (value >= 100) return formatCompactNumber(Math.round(value));
@@ -182,6 +163,10 @@ const platformChartConfig = {
     label: "Instagram",
     color: "var(--brand-ig-bg)",
   },
+  TIKTOK: {
+    label: "TikTok",
+    color: "var(--brand-tt-bg)",
+  },
 } satisfies ChartConfig;
 
 const dailyStackedChartConfig = {
@@ -197,100 +182,107 @@ const dailyStackedChartConfig = {
     label: "Instagram",
     color: "var(--brand-ig-bg)",
   },
+  TIKTOK: {
+    label: "TikTok",
+    color: "var(--brand-tt-bg)",
+  },
 } satisfies ChartConfig;
 
-function PlatformComparisonChart({
+const PlatformShareDonut = memo(function PlatformShareDonut({
   byPlatform,
+  totalViews,
 }: {
   byPlatform: Record<AnalyticsPlatform, PlatformAggregate>;
+  totalViews: number;
 }) {
-  const rows = ANALYTICS_PLATFORMS.map((platform) => ({
-    platform,
-    label: PLATFORM_LABELS[platform],
-    fill: PLATFORM_BAR_COLORS[platform],
-    ...byPlatform[platform],
-  }));
+  const rows = ANALYTICS_PLATFORMS.map((platform) => {
+    const agg = byPlatform[platform];
+    const share = totalViews > 0 ? Math.round((agg.views / totalViews) * 100) : 0;
+    return {
+      platform,
+      label: PLATFORM_LABELS[platform],
+      fill: PLATFORM_BAR_COLORS[platform],
+      share,
+      ...agg,
+    };
+  });
+
+  const nonZeroSlices = rows.filter((r) => r.views > 0);
+  const pieData =
+    nonZeroSlices.length > 0
+      ? nonZeroSlices
+      : [{ platform: "YOUTUBE" as AnalyticsPlatform, label: "No views yet", views: 1, fill: "var(--muted)", share: 0 }];
 
   return (
-    <div className="space-y-4">
-      <ChartContainer config={platformChartConfig} className="h-[220px] w-full aspect-auto">
-        <BarChart
-          accessibilityLayer
-          data={rows}
-          margin={{ top: 24, right: 8, left: 0, bottom: 0 }}
-        >
-          <CartesianGrid vertical={false} />
-          <XAxis
-            dataKey="label"
-            tickLine={false}
-            tickMargin={10}
-            axisLine={false}
-            tick={{ fill: "var(--foreground)", fontSize: 12, fontWeight: 700 }}
-          />
-          <YAxis
-            tickLine={false}
-            axisLine={false}
-            width={44}
-            allowDecimals={false}
-            tick={{ fill: "var(--foreground)", fontSize: 12, fontWeight: 700 }}
-            tickFormatter={(v) => formatCompactNumber(Number(v ?? 0))}
-          />
-          <ChartTooltip
-            cursor={{ fill: "var(--muted)", fillOpacity: 0.35 }}
-            content={<ChartTooltipContent nameKey="platform" />}
-          />
-          <Bar dataKey="views" radius={4} maxBarSize={68}>
-            {rows.map((row) => (
-              <Cell
-                key={row.platform}
-                fill={row.views > 0 ? row.fill : "var(--muted)"}
-              />
-            ))}
-            <LabelList
-              dataKey="views"
-              position="top"
-              offset={8}
-              fontSize={13}
-              fontWeight={700}
-              fill="var(--foreground)"
-              className="tabular-num fill-foreground font-mono font-bold"
-              formatter={(v: unknown) => formatCompactNumber(Number(v ?? 0))}
+    <div className="flex flex-1 flex-col justify-between gap-4">
+      <div className="relative mx-auto h-[210px] w-full max-w-[240px]">
+        <ChartContainer config={platformChartConfig} className="h-[210px] w-full aspect-auto">
+          <PieChart>
+            <ChartTooltip
+              content={<ChartTooltipContent nameKey="platform" hideLabel />}
             />
-          </Bar>
-        </BarChart>
-      </ChartContainer>
+            <Pie
+              data={pieData}
+              dataKey="views"
+              nameKey="label"
+              cx="50%"
+              cy="50%"
+              innerRadius={58}
+              outerRadius={90}
+              paddingAngle={nonZeroSlices.length > 1 ? 1.5 : 0}
+              stroke="var(--border)"
+              strokeWidth={2}
+              isAnimationActive={true}
+              animationDuration={280}
+              animationEasing="ease-out"
+            >
+              {pieData.map((entry) => (
+                <Cell key={entry.label} fill={entry.fill} />
+              ))}
+            </Pie>
+          </PieChart>
+        </ChartContainer>
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+          <span className="tabular-num font-heading text-2xl font-bold leading-none text-foreground">
+            {formatCompactNumber(totalViews)}
+          </span>
+          <span className="mt-1 text-xs font-medium text-muted-foreground">total views</span>
+        </div>
+      </div>
 
       <div className="divide-y-2 divide-border border-t-2 border-border pt-2">
         {rows.map((row) => (
           <div
             key={row.platform}
-            className="flex items-center justify-between gap-3 py-2 text-xs"
+            className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2 text-xs"
           >
             <div className="flex items-center gap-2 min-w-0">
-              <PlatformBadge platform={row.platform} />
-              <span className="tabular-num text-muted-foreground">
-                {row.posts} {row.posts === 1 ? "post" : "posts"}
+              <span
+                className="size-3 shrink-0 rounded-[2px] border-2 border-border"
+                style={{ backgroundColor: row.fill }}
+                aria-hidden="true"
+              />
+              <span className="font-bold text-foreground">{row.label}</span>
+              <span className="tabular-num whitespace-nowrap text-muted-foreground">
+                ({row.posts})
               </span>
             </div>
-            <div className="tabular-num flex items-center gap-4 text-foreground">
-              <span>
-                <span className="font-mono font-bold">{formatCompactNumber(row.views)}</span>{" "}
-                <span className="text-muted-foreground">views</span>
+            <div className="tabular-num flex items-center gap-3 text-foreground">
+              <span className="font-mono font-bold whitespace-nowrap">
+                {formatCompactNumber(row.views)}
               </span>
-              <span>
-                <span className="font-mono font-bold">{formatCompactNumber(row.likes)}</span>{" "}
-                <span className="text-muted-foreground">likes</span>
+              <span className="w-9 text-right font-mono font-bold text-muted-foreground whitespace-nowrap">
+                {row.share}%
               </span>
-              <span className="font-mono font-bold">{row.engagementRate.toFixed(1)}%</span>
             </div>
           </div>
         ))}
       </div>
     </div>
   );
-}
+});
 
-function ViewsTrendChart({
+const ViewsTrendChart = memo(function ViewsTrendChart({
   series,
   granularity,
 }: {
@@ -308,7 +300,7 @@ function ViewsTrendChart({
         <p className="text-sm font-bold text-foreground">No metric snapshots recorded yet</p>
         <p className="text-xs text-muted-foreground max-w-[38ch]">
           Click Sync metrics above to pull current views, likes, and comments from YouTube,
-          Facebook, and Instagram.
+          Facebook, Instagram, and TikTok.
         </p>
       </div>
     );
@@ -321,6 +313,7 @@ function ViewsTrendChart({
     YOUTUBE: point.byPlatform.YOUTUBE,
     FACEBOOK: point.byPlatform.FACEBOOK,
     INSTAGRAM: point.byPlatform.INSTAGRAM,
+    TIKTOK: point.byPlatform.TIKTOK,
   }));
 
   // AreaChart requires at least 2 points to render filled stacked areas; prepend a Start baseline when only 1 period exists
@@ -334,6 +327,7 @@ function ViewsTrendChart({
             YOUTUBE: 0,
             FACEBOOK: 0,
             INSTAGRAM: 0,
+            TIKTOK: 0,
           },
           rawPoints[0],
         ]
@@ -347,13 +341,13 @@ function ViewsTrendChart({
 
   return (
     <div className="space-y-3">
-      <ChartContainer config={dailyStackedChartConfig} className="h-[240px] w-full aspect-auto">
+      <ChartContainer config={dailyStackedChartConfig} className="h-[290px] w-full aspect-auto">
         <AreaChart
           accessibilityLayer
           data={chartData}
           margin={{
             top: 12,
-            left: 12,
+            left: 8,
             right: 12,
             bottom: 0,
           }}
@@ -369,42 +363,80 @@ function ViewsTrendChart({
           <YAxis
             tickLine={false}
             axisLine={false}
-            width={44}
+            width={46}
             allowDecimals={false}
             tick={{ fill: "var(--foreground)", fontSize: 12, fontWeight: 700 }}
             tickFormatter={(v) => formatCompactNumber(Number(v ?? 0))}
           />
           <ChartTooltip
-            cursor={false}
+            cursor={{ stroke: "var(--border)", strokeWidth: 1.5, strokeDasharray: "4 4" }}
             content={<ChartTooltipContent indicator="dot" />}
           />
           <Area
-            dataKey="INSTAGRAM"
-            type="natural"
-            fill="var(--color-INSTAGRAM)"
-            stroke="var(--color-INSTAGRAM)"
+            dataKey="TIKTOK"
+            type="linear"
+            fill="var(--color-TIKTOK)"
+            stroke="var(--border)"
+            strokeWidth={2}
+            isAnimationActive={true}
+            animationDuration={280}
+            animationEasing="ease-out"
             activeDot={{
               fill: "var(--chart-active-dot)",
+              stroke: "var(--border)",
+              strokeWidth: 2,
+              r: 4,
+            }}
+            stackId="a"
+          />
+          <Area
+            dataKey="INSTAGRAM"
+            type="linear"
+            fill="var(--color-INSTAGRAM)"
+            stroke="var(--border)"
+            strokeWidth={2}
+            isAnimationActive={true}
+            animationDuration={280}
+            animationEasing="ease-out"
+            activeDot={{
+              fill: "var(--chart-active-dot)",
+              stroke: "var(--border)",
+              strokeWidth: 2,
+              r: 4,
             }}
             stackId="a"
           />
           <Area
             dataKey="FACEBOOK"
-            type="natural"
+            type="linear"
             fill="var(--color-FACEBOOK)"
-            stroke="var(--color-FACEBOOK)"
+            stroke="var(--border)"
+            strokeWidth={2}
+            isAnimationActive={true}
+            animationDuration={280}
+            animationEasing="ease-out"
             activeDot={{
               fill: "var(--chart-active-dot)",
+              stroke: "var(--border)",
+              strokeWidth: 2,
+              r: 4,
             }}
             stackId="a"
           />
           <Area
             dataKey="YOUTUBE"
-            type="natural"
+            type="linear"
             fill="var(--color-YOUTUBE)"
-            stroke="var(--color-YOUTUBE)"
+            stroke="var(--border)"
+            strokeWidth={2}
+            isAnimationActive={true}
+            animationDuration={280}
+            animationEasing="ease-out"
             activeDot={{
               fill: "var(--chart-active-dot)",
+              stroke: "var(--border)",
+              strokeWidth: 2,
+              r: 4,
             }}
             stackId="a"
           />
@@ -429,7 +461,7 @@ function ViewsTrendChart({
       </div>
     </div>
   );
-}
+});
 
 export function AnalyticsClient({
   initialJobs,
@@ -449,8 +481,6 @@ export function AnalyticsClient({
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [pageSize, setPageSize] = useState<number>(10);
   const [page, setPage] = useState<number>(1);
-  const [selectedCompareIds, setSelectedCompareIds] = useState<string[]>([]);
-  const [compareMetric, setCompareMetric] = useState<CompareMetricKey>("views");
   const [syncing, setSyncing] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(initialLastSyncedAt);
   const [instagramInsightsLimited, setInstagramInsightsLimited] =
@@ -502,24 +532,6 @@ export function AnalyticsClient({
     () => sortedLeaderboard.slice(pageStartIndex, pageStartIndex + pageSize),
     [sortedLeaderboard, pageStartIndex, pageSize]
   );
-
-  const comparisonDataset = useMemo(
-    () => buildVideoComparisonDataset(summary.videoLeaderboard, selectedCompareIds, compareMetric, 4),
-    [summary.videoLeaderboard, selectedCompareIds, compareMetric]
-  );
-
-  function toggleCompareVideo(videoId: string) {
-    setSelectedCompareIds((prev) => {
-      if (prev.includes(videoId)) {
-        return prev.filter((id) => id !== videoId);
-      }
-      if (prev.length >= 4) {
-        toast.info("Select up to 4 videos at a time to compare.");
-        return prev;
-      }
-      return [...prev, videoId];
-    });
-  }
 
   function toggleSort(field: SortField) {
     setPage(1);
@@ -577,59 +589,110 @@ export function AnalyticsClient({
     }
   }
 
-  const kpiCards = [
-    {
-      label: "Total views",
-      value: formatCompactNumber(summary.totals.views),
-      detail: `${summary.totals.posts} published ${summary.totals.posts === 1 ? "post" : "posts"}`,
-      icon: Eye,
-    },
-    {
-      label: "Total likes",
-      value: formatCompactNumber(summary.totals.likes),
-      detail:
-        summary.totals.saves + summary.totals.shares > 0
-          ? `${formatCompactNumber(summary.totals.saves)} saves, ${formatCompactNumber(summary.totals.shares)} shares`
-          : "Across active filter",
-      icon: Heart,
-    },
-    {
-      label: "Total comments",
-      value: formatCompactNumber(summary.totals.comments),
-      detail: "Audience replies",
-      icon: MessageSquare,
-    },
-    {
-      label: "Engagement rate",
-      value: `${summary.totals.engagementRate.toFixed(1)}%`,
-      detail: "Interactions per view",
-      icon: TrendingUp,
-    },
-  ];
+  const kpiCards = useMemo(() => {
+    const computeSeriesDelta = (
+      values: number[]
+    ): { label: string; positive: boolean; neutral: boolean } => {
+      if (values.length < 2) {
+        return { label: "Live", positive: true, neutral: true };
+      }
+      const prev = values[values.length - 2];
+      const curr = values[values.length - 1];
+      if (prev <= 0 && curr <= 0) {
+        return { label: "0%", positive: true, neutral: true };
+      }
+      if (prev <= 0) {
+        return { label: `+${formatCompactNumber(curr)}`, positive: true, neutral: false };
+      }
+      const pct = ((curr - prev) / prev) * 100;
+      const rounded = Math.round(pct * 10) / 10;
+      if (rounded === 0) return { label: "0.0%", positive: true, neutral: true };
+      return {
+        label: `${rounded > 0 ? "+" : ""}${rounded.toFixed(1)}%`,
+        positive: rounded > 0,
+        neutral: false,
+      };
+    };
+
+    const viewsSpark = summary.dailySeries.map((p) => p.views);
+    const likesSpark = summary.dailySeries.map((p) => p.likes);
+    const commentsSpark = summary.dailySeries.map((p) => p.comments);
+    const engagementSpark = summary.dailySeries.map((p) => computeEngagementRate(p));
+
+    return [
+      {
+        label: "Total views",
+        value: formatCompactNumber(summary.totals.views),
+        detail: `${summary.totals.posts} published ${summary.totals.posts === 1 ? "post" : "posts"}`,
+        spark: viewsSpark,
+        sparkFill: "var(--chart-5)",
+        delta: computeSeriesDelta(viewsSpark),
+      },
+      {
+        label: "Total likes",
+        value: formatCompactNumber(summary.totals.likes),
+        detail:
+          summary.totals.saves + summary.totals.shares > 0
+            ? `${formatCompactNumber(summary.totals.saves)} ${summary.totals.saves === 1 ? "save" : "saves"}, ${formatCompactNumber(summary.totals.shares)} ${summary.totals.shares === 1 ? "share" : "shares"}`
+            : "Across active filter",
+        spark: likesSpark,
+        sparkFill: "var(--chart-1)",
+        delta: computeSeriesDelta(likesSpark),
+      },
+      {
+        label: "Total comments",
+        value: formatCompactNumber(summary.totals.comments),
+        detail: "Audience replies",
+        spark: commentsSpark,
+        sparkFill: "var(--chart-4)",
+        delta: computeSeriesDelta(commentsSpark),
+      },
+      {
+        label: "Engagement rate",
+        value: `${summary.totals.engagementRate.toFixed(1)}%`,
+        detail: "Interactions per view",
+        spark: engagementSpark,
+        sparkFill: "var(--brand-ig-bg)",
+        delta: computeSeriesDelta(engagementSpark),
+      },
+    ];
+  }, [summary]);
 
   return (
     <div className="space-y-8">
       {/* Header & Controls */}
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="space-y-1">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0 space-y-1">
           <h1 className="text-3xl font-bold tracking-tight text-foreground md:text-4xl">
             Analytics
           </h1>
-          <p className="text-sm text-muted-foreground">
-            Compare views, likes, comments, and engagement across YouTube Shorts, Facebook Reels,
-            and Instagram Reels.
-          </p>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+            <span>
+              Views, likes, comments, and engagement across YouTube, Facebook, Instagram, and TikTok.
+            </span>
+            {lastSyncedAt && (
+              <span className="tabular-num text-xs text-muted-foreground">
+                Last synced {formatJakartaDateTime(lastSyncedAt)}
+              </span>
+            )}
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          {lastSyncedAt && (
-            <span className="tabular-num text-xs text-muted-foreground">
-              Synced {formatJakartaDateTime(lastSyncedAt)}
-            </span>
-          )}
+        <div className="flex shrink-0 flex-wrap items-center gap-2.5 sm:ml-auto">
+          <Button
+            variant="neutral"
+            size="sm"
+            nativeButton={false}
+            render={<Link href="/analytics/compare" />}
+            className="font-bold"
+          >
+            <GitCompareArrows className="size-4" aria-hidden="true" />
+            <span>Compare videos</span>
+          </Button>
           <Button
             type="button"
             variant="default"
+            size="sm"
             onClick={handleSyncMetrics}
             disabled={syncing}
             className="cursor-pointer font-bold"
@@ -638,7 +701,7 @@ export function AnalyticsClient({
               className={`size-4 ${syncing ? "motion-safe:animate-spin" : ""}`}
               aria-hidden="true"
             />
-            <span>{syncing ? "Syncing metrics…" : "Sync metrics"}</span>
+            <span>{syncing ? "Syncing…" : "Sync metrics"}</span>
           </Button>
         </div>
       </div>
@@ -648,7 +711,7 @@ export function AnalyticsClient({
         <div
           role="tablist"
           aria-label="Filter analytics by platform"
-          className="inline-flex max-w-full overflow-x-auto rounded-base border-2 border-border bg-secondary-background p-1 gap-1 shadow-shadow"
+          className="inline-flex max-w-full flex-wrap rounded-base border-2 border-border bg-secondary-background p-1 gap-1 shadow-shadow"
         >
           {PLATFORM_TABS.map((tab) => {
             const active = platformFilter === tab.id;
@@ -661,8 +724,8 @@ export function AnalyticsClient({
                 onClick={() => setPlatformFilter(tab.id)}
                 className={
                   active
-                    ? "h-8 rounded-base border-2 border-border bg-main px-3 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
-                    : "h-8 rounded-base border-2 border-transparent px-3 text-xs font-bold text-muted-foreground transition-colors hover:text-foreground cursor-pointer whitespace-nowrap"
+                    ? "h-8 max-sm:h-9 rounded-base border-2 border-border bg-main px-3 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
+                    : "h-8 max-sm:h-9 rounded-base border-2 border-transparent px-3 text-xs font-bold text-muted-foreground transition-colors hover:text-foreground cursor-pointer whitespace-nowrap"
                 }
               >
                 {tab.label}
@@ -687,8 +750,8 @@ export function AnalyticsClient({
                 onClick={() => setDateRange(tab.id)}
                 className={
                   active
-                    ? "h-8 rounded-base border-2 border-border bg-main px-3 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
-                    : "h-8 rounded-base border-2 border-transparent px-3 text-xs font-bold text-muted-foreground transition-colors hover:text-foreground cursor-pointer whitespace-nowrap"
+                    ? "h-8 max-sm:h-9 rounded-base border-2 border-border bg-main px-3 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
+                    : "h-8 max-sm:h-9 rounded-base border-2 border-transparent px-3 text-xs font-bold text-muted-foreground transition-colors hover:text-foreground cursor-pointer whitespace-nowrap"
                 }
               >
                 {tab.label}
@@ -720,39 +783,55 @@ export function AnalyticsClient({
         </div>
       )}
 
-      {/* 4 KPI Tiles */}
+      {/* 4 KPI Tiles with Sparklines & Delta Pills */}
       <section aria-label="Performance KPIs" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {kpiCards.map((card) => (
-          <div key={card.label} className="neo-card p-5 flex flex-col justify-between gap-4">
+        {kpiCards.map((card, idx) => (
+          <div
+            key={card.label}
+            className={`neo-card neo-enter neo-delay-${idx + 1} p-5 flex flex-col justify-between gap-4`}
+          >
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-heading font-bold text-foreground">
                 {card.label}
               </span>
-              <card.icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+              <span
+                className={
+                  card.delta.neutral
+                    ? "pill-neutral inline-flex items-center gap-1 rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap"
+                    : card.delta.positive
+                      ? "pill-success inline-flex items-center gap-1 rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap"
+                      : "pill-error inline-flex items-center gap-1 rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap"
+                }
+              >
+                {!card.delta.neutral &&
+                  (card.delta.positive ? (
+                    <TrendingUp className="size-3 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <TrendingDown className="size-3 shrink-0" aria-hidden="true" />
+                  ))}
+                <span className="tabular-num">{card.delta.label}</span>
+              </span>
             </div>
-            <div className="space-y-1">
-              <div className="tabular-num font-heading text-4xl font-bold text-foreground">
-                {card.value}
+            <div className="flex items-end justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <div className="tabular-num font-heading text-4xl font-bold leading-none text-foreground">
+                  {card.value}
+                </div>
+                <p className="truncate text-xs text-muted-foreground">{card.detail}</p>
               </div>
-              <p className="text-xs text-muted-foreground">{card.detail}</p>
+              <KpiSparkline
+                values={card.spark}
+                fillVar={card.sparkFill}
+                label={`${card.label} sparkline`}
+              />
             </div>
           </div>
         ))}
       </section>
 
-      {/* Charts Grid */}
-      <div className="grid gap-6 xl:grid-cols-2">
-        <section className="neo-card p-5 space-y-4 min-w-0">
-          <div className="flex items-baseline justify-between gap-3">
-            <h2 className="text-lg font-bold tracking-tight text-foreground">
-              Platform comparison
-            </h2>
-            <span className="text-xs text-muted-foreground">Latest synced views</span>
-          </div>
-          <PlatformComparisonChart byPlatform={summary.byPlatform} />
-        </section>
-
-        <section className="neo-card p-5 space-y-4 min-w-0">
+      {/* Hero Row: Asymmetric 2/3 Views Trend + 1/3 Platform Share Donut */}
+      <div className="grid gap-6 xl:grid-cols-3">
+        <section className="neo-card neo-enter neo-delay-2 p-5 space-y-4 min-w-0 xl:col-span-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-bold tracking-tight text-foreground">
@@ -766,7 +845,7 @@ export function AnalyticsClient({
             <div
               role="tablist"
               aria-label="Views trend interval"
-              className="inline-flex max-w-full overflow-x-auto rounded-base border-2 border-border bg-background p-0.5 gap-0.5"
+              className="inline-flex max-w-full flex-wrap rounded-base border-2 border-border bg-background p-0.5 gap-0.5"
             >
               {GRANULARITY_TABS.map((tab) => {
                 const active = trendGranularity === tab.id;
@@ -786,8 +865,8 @@ export function AnalyticsClient({
                     }}
                     className={
                       active
-                        ? "h-7 rounded-base border-2 border-border bg-main px-2.5 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
-                        : "h-7 rounded-base border-2 border-transparent px-2.5 text-xs font-bold text-muted-foreground transition-colors hover:text-foreground cursor-pointer whitespace-nowrap"
+                        ? "h-7 max-sm:h-9 rounded-base border-2 border-border bg-main px-2.5 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
+                        : "h-7 max-sm:h-9 rounded-base border-2 border-transparent px-2.5 text-xs font-bold text-muted-foreground transition-colors hover:text-foreground cursor-pointer whitespace-nowrap"
                     }
                   >
                     {tab.label}
@@ -798,147 +877,20 @@ export function AnalyticsClient({
           </div>
           <ViewsTrendChart series={summary.dailySeries} granularity={trendGranularity} />
         </section>
-      </div>
 
-      {/* Multi-Video Side-by-Side Comparison Panel (2-4 selected videos) */}
-      {comparisonDataset.length >= 2 && (
-        <section
-          aria-label="Compare selected videos across platforms"
-          className="neo-card p-5 space-y-4"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-2">
-                <GitCompareArrows className="size-4 shrink-0 text-foreground" aria-hidden="true" />
-                <h2 className="text-lg font-bold tracking-tight text-foreground">
-                  Video comparison ({comparisonDataset.length})
-                </h2>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                Side-by-side platform breakdown across selected videos.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2.5">
-              <div
-                role="tablist"
-                aria-label="Select comparison metric"
-                className="inline-flex max-w-full overflow-x-auto rounded-base border-2 border-border bg-background p-0.5 gap-0.5"
-              >
-                {COMPARE_METRIC_TABS.map((tab) => {
-                  const active = compareMetric === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setCompareMetric(tab.id)}
-                      className={
-                        active
-                          ? "h-7 rounded-base border-2 border-border bg-main px-2.5 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
-                          : "h-7 rounded-base border-2 border-transparent px-2.5 text-xs font-bold text-muted-foreground transition-colors hover:text-foreground cursor-pointer whitespace-nowrap"
-                      }
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <Button
-                type="button"
-                size="xs"
-                variant="neutral"
-                onClick={() => setSelectedCompareIds([])}
-                className="cursor-pointer font-bold"
-              >
-                <X className="size-3.5" aria-hidden="true" />
-                <span>Clear</span>
-              </Button>
-            </div>
+        <section className="neo-card neo-enter neo-delay-3 p-5 flex flex-col gap-4 min-w-0">
+          <div>
+            <h2 className="text-lg font-bold tracking-tight text-foreground">
+              Platform share
+            </h2>
+            <p className="text-xs text-muted-foreground">Share of synced views by channel</p>
           </div>
-
-          <ChartContainer config={dailyStackedChartConfig} className="h-[260px] w-full aspect-auto">
-            <BarChart
-              accessibilityLayer
-              data={comparisonDataset}
-              margin={{ top: 16, right: 12, left: 0, bottom: 0 }}
-            >
-              <CartesianGrid vertical={false} />
-              <XAxis
-                dataKey="shortTitle"
-                tickLine={false}
-                tickMargin={10}
-                axisLine={false}
-                tick={{ fill: "var(--foreground)", fontSize: 12, fontWeight: 700 }}
-              />
-              <YAxis
-                tickLine={false}
-                axisLine={false}
-                width={44}
-                allowDecimals={compareMetric === "engagementRate"}
-                tick={{ fill: "var(--foreground)", fontSize: 12, fontWeight: 700 }}
-                tickFormatter={(v) => formatCompareValue(Number(v ?? 0), compareMetric)}
-              />
-              <ChartTooltip
-                cursor={{ fill: "var(--muted)", fillOpacity: 0.35 }}
-                content={<ChartTooltipContent indicator="dot" />}
-              />
-              <ChartLegend content={<ChartLegendContent />} />
-              <Bar dataKey="YOUTUBE" fill="var(--color-YOUTUBE)" radius={4} maxBarSize={36} />
-              <Bar dataKey="FACEBOOK" fill="var(--color-FACEBOOK)" radius={4} maxBarSize={36} />
-              <Bar dataKey="INSTAGRAM" fill="var(--color-INSTAGRAM)" radius={4} maxBarSize={36} />
-            </BarChart>
-          </ChartContainer>
-
-          <div className="grid gap-3 border-t-2 border-border pt-3 sm:grid-cols-2 xl:grid-cols-4">
-            {comparisonDataset.map((item) => (
-              <div
-                key={item.videoId}
-                className="rounded-base border-2 border-border bg-background p-3 space-y-2 text-xs"
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <Link
-                    href={`/analytics/${item.videoId}`}
-                    className="truncate font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
-                  >
-                    {item.videoTitle}
-                  </Link>
-                  <button
-                    type="button"
-                    onClick={() => toggleCompareVideo(item.videoId)}
-                    aria-label={`Remove ${item.videoTitle} from comparison`}
-                    className="shrink-0 cursor-pointer text-muted-foreground hover:text-foreground"
-                  >
-                    <X className="size-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-                <div className="grid grid-cols-3 gap-1.5">
-                  <div>
-                    <div className="text-[11px] text-muted-foreground">YT</div>
-                    <div className="tabular-num font-mono font-bold text-foreground">
-                      {formatCompareValue(item.YOUTUBE, compareMetric)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-muted-foreground">FB</div>
-                    <div className="tabular-num font-mono font-bold text-foreground">
-                      {formatCompareValue(item.FACEBOOK, compareMetric)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[11px] text-muted-foreground">IG</div>
-                    <div className="tabular-num font-mono font-bold text-foreground">
-                      {formatCompareValue(item.INSTAGRAM, compareMetric)}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
+          <PlatformShareDonut
+            byPlatform={summary.byPlatform}
+            totalViews={summary.totals.views}
+          />
         </section>
-      )}
+      </div>
 
       {/* Cross-Platform Video Leaderboard */}
       <section aria-label="Cross-platform video leaderboard" className="space-y-3">
@@ -950,12 +902,8 @@ export function AnalyticsClient({
             <p className="tabular-num text-xs text-muted-foreground">
               {sortedLeaderboard.length}{" "}
               {sortedLeaderboard.length === 1 ? "video" : "videos"}
-              {searchQuery.trim() ? ` matching "${searchQuery.trim()}"` : ""}
-              {selectedCompareIds.length === 1
-                ? " (check 1 more video to compare side by side)"
-                : selectedCompareIds.length >= 2
-                  ? ` (${selectedCompareIds.length}/4 selected for comparison)`
-                  : " (check 2-4 videos to compare or click any title for full details)"}
+              {searchQuery.trim() ? ` matching "${searchQuery.trim()}"` : ""} (click any title for
+              full details)
             </p>
           </div>
 
@@ -1019,14 +967,11 @@ export function AnalyticsClient({
           ) : (
             <Table className="border-0">
               <TableHeader>
-                <TableRow className="bg-main text-main-foreground hover:bg-main">
-                  <TableHead className="w-10 text-center font-heading font-bold text-main-foreground">
-                    <span className="sr-only">Compare</span>
-                  </TableHead>
-                  <TableHead className="w-10 text-center font-heading font-bold text-main-foreground">
+                <TableRow className="table-head-wash">
+                  <TableHead className="w-8 px-2 text-center font-heading font-bold text-foreground">
                     #
                   </TableHead>
-                  <TableHead className="font-heading font-bold text-main-foreground">
+                  <TableHead className="px-2.5 font-heading font-bold text-foreground">
                     Video
                   </TableHead>
                   <TableHead
@@ -1037,25 +982,40 @@ export function AnalyticsClient({
                           : "ascending"
                         : "none"
                     }
-                    className="font-heading font-bold text-main-foreground"
+                    className="px-2 font-heading font-bold text-foreground whitespace-nowrap"
                   >
                     <button
                       type="button"
                       onClick={() => toggleSort("firstPublishedAtIso")}
-                      className="inline-flex cursor-pointer items-center gap-1 font-heading font-bold text-main-foreground hover:opacity-80"
+                      className="inline-flex min-h-8 cursor-pointer items-center gap-1 font-heading font-bold text-foreground hover:opacity-80"
                     >
                       <span>Published</span>
                       {renderSortIcon("firstPublishedAtIso")}
                     </button>
                   </TableHead>
-                  <TableHead className="text-right font-heading font-bold text-main-foreground">
-                    YouTube
+                  <TableHead
+                    title="YouTube views"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
+                  >
+                    YT
                   </TableHead>
-                  <TableHead className="text-right font-heading font-bold text-main-foreground">
-                    Facebook
+                  <TableHead
+                    title="Facebook views"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
+                  >
+                    FB
                   </TableHead>
-                  <TableHead className="text-right font-heading font-bold text-main-foreground">
-                    Instagram
+                  <TableHead
+                    title="Instagram views"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
+                  >
+                    IG
+                  </TableHead>
+                  <TableHead
+                    title="TikTok views"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
+                  >
+                    TT
                   </TableHead>
                   <TableHead
                     aria-sort={
@@ -1065,14 +1025,14 @@ export function AnalyticsClient({
                           : "ascending"
                         : "none"
                     }
-                    className="text-right font-heading font-bold text-main-foreground"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
                   >
                     <button
                       type="button"
                       onClick={() => toggleSort("totalViews")}
-                      className="inline-flex cursor-pointer items-center justify-end gap-1 font-heading font-bold text-main-foreground hover:opacity-80"
+                      className="inline-flex min-h-8 cursor-pointer items-center justify-end gap-1 font-heading font-bold text-foreground hover:opacity-80"
                     >
-                      <span>Total views</span>
+                      <span>Total</span>
                       {renderSortIcon("totalViews")}
                     </button>
                   </TableHead>
@@ -1084,14 +1044,14 @@ export function AnalyticsClient({
                           : "ascending"
                         : "none"
                     }
-                    className="text-right font-heading font-bold text-main-foreground"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
                   >
                     <button
                       type="button"
                       onClick={() => toggleSort("viewsPerDay")}
-                      className="inline-flex cursor-pointer items-center justify-end gap-1 font-heading font-bold text-main-foreground hover:opacity-80"
+                      className="inline-flex min-h-8 cursor-pointer items-center justify-end gap-1 font-heading font-bold text-foreground hover:opacity-80"
                     >
-                      <span>Views/day</span>
+                      <span>/day</span>
                       {renderSortIcon("viewsPerDay")}
                     </button>
                   </TableHead>
@@ -1103,19 +1063,22 @@ export function AnalyticsClient({
                           : "ascending"
                         : "none"
                     }
-                    className="text-right font-heading font-bold text-main-foreground"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
                   >
                     <button
                       type="button"
                       onClick={() => toggleSort("totalLikes")}
-                      className="inline-flex cursor-pointer items-center justify-end gap-1 font-heading font-bold text-main-foreground hover:opacity-80"
+                      className="inline-flex min-h-8 cursor-pointer items-center justify-end gap-1 font-heading font-bold text-foreground hover:opacity-80"
                     >
                       <span>Likes</span>
                       {renderSortIcon("totalLikes")}
                     </button>
                   </TableHead>
-                  <TableHead className="text-right font-heading font-bold text-main-foreground">
-                    Comments
+                  <TableHead
+                    title="Comments"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
+                  >
+                    Cmts
                   </TableHead>
                   <TableHead
                     aria-sort={
@@ -1125,42 +1088,33 @@ export function AnalyticsClient({
                           : "ascending"
                         : "none"
                     }
-                    className="text-right font-heading font-bold text-main-foreground"
+                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
                   >
                     <button
                       type="button"
                       onClick={() => toggleSort("engagementRate")}
-                      className="inline-flex cursor-pointer items-center justify-end gap-1 font-heading font-bold text-main-foreground hover:opacity-80"
+                      className="inline-flex min-h-8 cursor-pointer items-center justify-end gap-1 font-heading font-bold text-foreground hover:opacity-80"
                     >
                       <span>Eng.</span>
                       {renderSortIcon("engagementRate")}
                     </button>
                   </TableHead>
-                  <TableHead className="text-right font-heading font-bold text-main-foreground">
-                    Details
+                  <TableHead className="w-10 px-2 text-right font-heading font-bold text-foreground">
+                    <span className="sr-only">Details</span>
                   </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {pagedLeaderboard.map((row, idx) => {
-                  const isCompared = selectedCompareIds.includes(row.videoId);
-                  return (
+                {pagedLeaderboard.map((row, idx) => (
                   <TableRow key={row.videoId} className="row-interactive bg-secondary-background">
-                    <TableCell className="py-3 text-center">
-                      <Checkbox
-                        checked={isCompared}
-                        onCheckedChange={() => toggleCompareVideo(row.videoId)}
-                        aria-label={`Compare ${row.videoTitle}`}
-                      />
-                    </TableCell>
-                    <TableCell className="tabular-num py-3 text-center font-mono text-xs font-bold text-muted-foreground">
+                    <TableCell className="tabular-num px-2 py-2.5 text-center font-mono text-xs font-bold text-muted-foreground">
                       {pageStartIndex + idx + 1}
                     </TableCell>
-                    <TableCell className="py-3">
-                      <div className="flex items-center gap-3 min-w-0">
+                    <TableCell className="px-2.5 py-2.5">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <Link
                           href={`/analytics/${row.videoId}`}
-                          className="media-frame h-11 w-7 shrink-0 rounded-base border-2 border-border"
+                          className="media-frame h-10 w-6 shrink-0 rounded-base border-2 border-border before:absolute before:-inset-y-0.5 before:-inset-x-2.5 before:content-['']"
                           aria-label={`View analytics details for ${row.videoTitle}`}
                         >
                           {row.thumbnail9x16Path ? (
@@ -1180,14 +1134,17 @@ export function AnalyticsClient({
                         <div className="min-w-0">
                           <Link
                             href={`/analytics/${row.videoId}`}
-                            className="block truncate text-sm font-bold text-foreground max-w-[230px] underline decoration-2 underline-offset-4 hover:opacity-75"
+                            title={row.videoTitle}
+                            className="block truncate py-1.5 -my-1 text-sm font-bold text-foreground max-w-[185px] underline decoration-2 underline-offset-4 hover:opacity-75"
                           >
                             {row.videoTitle}
                           </Link>
                           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                            <span className="truncate font-mono max-w-[165px]">
-                              {row.videoLabel}
-                            </span>
+                            {row.videoLabel !== row.videoTitle && (
+                              <span className="truncate font-mono max-w-[130px]">
+                                {row.videoLabel}
+                              </span>
+                            )}
                             {row.durationMs != null && (
                               <span className="tabular-num shrink-0 font-mono font-bold text-foreground">
                                 {formatDurationMs(row.durationMs)}
@@ -1197,7 +1154,7 @@ export function AnalyticsClient({
                         </div>
                       </div>
                     </TableCell>
-                    <TableCell className="tabular-num py-3 text-xs font-bold text-foreground whitespace-nowrap">
+                    <TableCell className="tabular-num px-2 py-2.5 text-xs font-bold text-foreground whitespace-nowrap">
                       {formatPublishedDateWib(row.firstPublishedAtIso)}
                     </TableCell>
                     {ANALYTICS_PLATFORMS.map((platform) => {
@@ -1206,7 +1163,7 @@ export function AnalyticsClient({
                       return (
                         <TableCell
                           key={platform}
-                          className="tabular-num py-3 text-right font-mono text-xs"
+                          className="tabular-num px-2 py-2.5 text-right font-mono text-xs whitespace-nowrap"
                         >
                           {val === null ? (
                             <span className="text-muted-foreground">-</span>
@@ -1215,7 +1172,7 @@ export function AnalyticsClient({
                               href={url}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center justify-end gap-1 font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
+                              className="inline-flex min-h-8 items-center justify-end gap-0.5 font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
                             >
                               <span>{formatCompactNumber(val)}</span>
                               <ExternalLink className="size-3 shrink-0" aria-hidden="true" />
@@ -1228,36 +1185,35 @@ export function AnalyticsClient({
                         </TableCell>
                       );
                     })}
-                    <TableCell className="tabular-num py-3 text-right font-mono text-sm font-bold text-foreground">
+                    <TableCell className="tabular-num px-2 py-2.5 text-right font-mono text-sm font-bold text-foreground whitespace-nowrap">
                       {formatCompactNumber(row.totalViews)}
                     </TableCell>
-                    <TableCell className="tabular-num py-3 text-right font-mono text-xs font-bold text-foreground">
+                    <TableCell className="tabular-num px-2 py-2.5 text-right font-mono text-xs font-bold text-foreground whitespace-nowrap">
                       {formatViewsPerDay(row.viewsPerDay)}
                     </TableCell>
-                    <TableCell className="tabular-num py-3 text-right font-mono text-xs text-foreground">
+                    <TableCell className="tabular-num px-2 py-2.5 text-right font-mono text-xs text-foreground whitespace-nowrap">
                       {formatCompactNumber(row.totalLikes)}
                     </TableCell>
-                    <TableCell className="tabular-num py-3 text-right font-mono text-xs text-foreground">
+                    <TableCell className="tabular-num px-2 py-2.5 text-right font-mono text-xs text-foreground whitespace-nowrap">
                       {formatCompactNumber(row.totalComments)}
                     </TableCell>
-                    <TableCell className="tabular-num py-3 text-right font-mono text-xs font-bold text-foreground">
+                    <TableCell className="tabular-num px-2 py-2.5 text-right font-mono text-xs font-bold text-foreground whitespace-nowrap">
                       {row.engagementRate.toFixed(1)}%
                     </TableCell>
-                    <TableCell className="py-3 text-right">
+                    <TableCell className="px-2 py-2.5 text-right">
                       <Button
-                        size="xs"
+                        size="icon-xs"
                         variant="neutral"
                         nativeButton={false}
                         render={<Link href={`/analytics/${row.videoId}`} />}
-                        className="font-bold whitespace-nowrap"
+                        aria-label={`View full details for ${row.videoTitle}`}
+                        title="View full video details"
                       >
-                        <span>Details</span>
                         <ArrowUpRight className="size-3.5" aria-hidden="true" />
                       </Button>
                     </TableCell>
                   </TableRow>
-                  );
-                })}
+                ))}
               </TableBody>
             </Table>
           )}
@@ -1334,11 +1290,11 @@ export function AnalyticsClient({
           <h2 className="text-lg font-bold tracking-tight text-foreground">
             Top performing posts
           </h2>
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {summary.topJobs.slice(0, 4).map((post) => (
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            {summary.topJobs.slice(0, 4).map((post, idx) => (
               <div
                 key={post.jobId}
-                className="neo-card p-4 flex flex-col justify-between gap-3"
+                className={`neo-card neo-enter neo-delay-${Math.min(idx + 1, 4)} p-4 flex min-w-0 flex-col justify-between gap-3`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <PlatformBadge platform={post.platform} />
@@ -1348,7 +1304,7 @@ export function AnalyticsClient({
                       target="_blank"
                       rel="noreferrer"
                       aria-label={`Open ${post.videoTitle} on ${PLATFORM_LABELS[post.platform]}`}
-                      className="inline-flex items-center gap-1 text-xs font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
+                      className="inline-flex min-h-8 items-center gap-1 text-xs font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
                     >
                       <span>Open</span>
                       <ExternalLink className="size-3" aria-hidden="true" />
@@ -1359,13 +1315,15 @@ export function AnalyticsClient({
                 <div className="min-w-0 space-y-0.5">
                   <Link
                     href={`/analytics/${post.videoId}`}
-                    className="block truncate text-sm font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
+                    className="block truncate py-1.5 -my-1 text-sm font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
                   >
                     {post.videoTitle}
                   </Link>
-                  <div className="truncate font-mono text-xs text-muted-foreground">
-                    {post.videoLabel}
-                  </div>
+                  {post.videoLabel !== post.videoTitle && (
+                    <div className="truncate font-mono text-xs text-muted-foreground">
+                      {post.videoLabel}
+                    </div>
+                  )}
                 </div>
 
                 <div className="tabular-num grid grid-cols-3 gap-2 border-t-2 border-border pt-2.5 text-xs">

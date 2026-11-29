@@ -6,9 +6,11 @@ import {
   buildVideoComparisonDataset,
   computeEngagementRate,
   computeViewsPerDay,
+  extractTikTokVideoId,
   groupDailySeriesByGranularity,
   parseFacebookVideoMetrics,
   parseInstagramMediaMetrics,
+  parseTikTokVideoMetrics,
   parseYouTubeVideoStatistics,
   toJakartaDateKey,
 } from "./metrics";
@@ -150,27 +152,44 @@ test("computeEngagementRate and aggregateAnalyticsDashboard build platform total
         { dateKey: "2026-11-26", views: 600, likes: 40, comments: 5, shares: 3, saves: 10, reach: 500 },
       ],
     },
+    {
+      jobId: "j-tt-1",
+      videoId: "v-1",
+      videoLabel: "dua-pengemis-buta-a4",
+      videoTitle: "Dua Pengemis Buta",
+      thumbnail9x16Path: null,
+      durationMs: 65_000,
+      platform: "TIKTOK",
+      publishedUrl: "https://www.tiktok.com/@hubz/video/123",
+      publishedAtIso: "2026-11-25T12:00:00.000Z",
+      snapshots: [
+        { dateKey: "2026-11-26", views: 200, likes: 15, comments: 2, shares: 1, saves: 3, reach: 190 },
+      ],
+    },
   ], Date.parse("2026-11-27T08:00:00.000Z"));
 
-  assert.equal(summary.totals.views, 1800);
-  assert.equal(summary.totals.likes, 125);
-  assert.equal(summary.totals.comments, 15);
+  assert.equal(summary.totals.views, 2000);
+  assert.equal(summary.totals.likes, 140);
+  assert.equal(summary.totals.comments, 17);
   assert.equal(summary.byPlatform.YOUTUBE.views, 800);
   assert.equal(summary.byPlatform.FACEBOOK.views, 400);
   assert.equal(summary.byPlatform.INSTAGRAM.views, 600);
+  assert.equal(summary.byPlatform.TIKTOK.views, 200);
   assert.equal(summary.videoLeaderboard.length, 1);
-  assert.equal(summary.videoLeaderboard[0].totalViews, 1800);
+  assert.equal(summary.videoLeaderboard[0].totalViews, 2000);
   assert.equal(summary.videoLeaderboard[0].durationMs, 65_000);
   assert.equal(summary.videoLeaderboard[0].firstPublishedAtIso, "2026-11-25T08:00:00.000Z");
-  assert.equal(summary.videoLeaderboard[0].viewsPerDay, 900);
+  assert.equal(summary.videoLeaderboard[0].viewsPerDay, 1000);
   assert.equal(summary.videoLeaderboard[0].platformViews.YOUTUBE, 800);
   assert.equal(summary.videoLeaderboard[0].platformViews.FACEBOOK, 400);
   assert.equal(summary.videoLeaderboard[0].platformViews.INSTAGRAM, 600);
+  assert.equal(summary.videoLeaderboard[0].platformViews.TIKTOK, 200);
   assert.equal(summary.dailySeries.length, 2);
-  assert.equal(summary.dailySeries[1].views, 1800);
+  assert.equal(summary.dailySeries[1].views, 2000);
   assert.equal(summary.dailySeries[1].byPlatform.YOUTUBE, 800);
   assert.equal(summary.dailySeries[1].byPlatform.FACEBOOK, 400);
   assert.equal(summary.dailySeries[1].byPlatform.INSTAGRAM, 600);
+  assert.equal(summary.dailySeries[1].byPlatform.TIKTOK, 200);
 
   assert.deepEqual(buildPaginationItems(1, 1), [1]);
   assert.deepEqual(buildPaginationItems(1, 4), [1, 2, 3, 4]);
@@ -189,7 +208,7 @@ test("groupDailySeriesByGranularity rolls up cumulative snapshots into daily, we
       shares: 0,
       saves: 0,
       reach: 0,
-      byPlatform: { YOUTUBE: 350, FACEBOOK: 50, INSTAGRAM: 0 },
+      byPlatform: { YOUTUBE: 350, FACEBOOK: 50, INSTAGRAM: 0, TIKTOK: 0 },
     },
     {
       dateKey: "2026-11-27", // Fri of same week
@@ -199,7 +218,7 @@ test("groupDailySeriesByGranularity rolls up cumulative snapshots into daily, we
       shares: 1,
       saves: 2,
       reach: 200,
-      byPlatform: { YOUTUBE: 700, FACEBOOK: 120, INSTAGRAM: 80 },
+      byPlatform: { YOUTUBE: 700, FACEBOOK: 120, INSTAGRAM: 80, TIKTOK: 0 },
     },
     {
       dateKey: "2026-12-02", // Wed of next week (Mon 2026-11-30) and next month (Dec 2026)
@@ -209,7 +228,7 @@ test("groupDailySeriesByGranularity rolls up cumulative snapshots into daily, we
       shares: 4,
       saves: 9,
       reach: 500,
-      byPlatform: { YOUTUBE: 1000, FACEBOOK: 300, INSTAGRAM: 200 },
+      byPlatform: { YOUTUBE: 1000, FACEBOOK: 300, INSTAGRAM: 200, TIKTOK: 0 },
     },
   ];
 
@@ -289,4 +308,22 @@ test("buildVideoComparisonDataset builds per-platform comparison points across v
   const byEng = buildVideoComparisonDataset(summary.videoLeaderboard, ["v1"], "engagementRate");
   assert.equal(byEng[0].YOUTUBE, 11); // (50+5)/500 = 11%
   assert.equal(byEng[0].INSTAGRAM, 15); // (20+4+2+4)/200 = 15%
+});
+
+test("parseTikTokVideoMetrics and extractTikTokVideoId handle Display API v2 responses and URLs", () => {
+  assert.deepEqual(
+    parseTikTokVideoMetrics({
+      view_count: 1450,
+      like_count: 120,
+      comment_count: 14,
+      share_count: 9,
+    }),
+    { views: 1450, likes: 120, comments: 14, shares: 9, saves: 0, reach: 0 }
+  );
+  assert.equal(extractTikTokVideoId("7312345678901234567", null), "7312345678901234567");
+  assert.equal(
+    extractTikTokVideoId("v_pub_file~v2-1.999", "https://www.tiktok.com/@hubz/video/7399999999999999999"),
+    "7399999999999999999"
+  );
+  assert.equal(extractTikTokVideoId("v_pub_file~v2-1.999", null), null);
 });

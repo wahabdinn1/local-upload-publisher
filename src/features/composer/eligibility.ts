@@ -65,13 +65,14 @@ export type PlatformDraftCopyInput = {
   youtubeCaption: string;
   facebookCaption: string;
   instagramCaption: string;
+  tiktokCaption: string;
 };
 
 export function resolvePlatformDraftCopy(
   draft: PlatformDraftCopyInput,
   kit: Pick<
     ParsedHubzKit,
-    "youtubeHashtags" | "facebookHashtags" | "instagramHashtags" | "socialHashtags"
+    "youtubeHashtags" | "facebookHashtags" | "instagramHashtags" | "tiktokHashtags" | "socialHashtags"
   > | null,
   platform: Platform
 ): { title: string | null; caption: string; hashtags: string } {
@@ -88,6 +89,14 @@ export function resolvePlatformDraftCopy(
       title: draft.facebookTitle,
       caption: draft.facebookCaption,
       hashtags: fbTags?.join(" ") ?? "",
+    };
+  }
+  if (platform === "TIKTOK") {
+    const ttTags = kit?.tiktokHashtags.length ? kit.tiktokHashtags : kit?.socialHashtags;
+    return {
+      title: null,
+      caption: draft.tiktokCaption,
+      hashtags: ttTags?.join(" ") ?? "",
     };
   }
   const igTags = kit?.instagramHashtags.length ? kit.instagramHashtags : kit?.socialHashtags;

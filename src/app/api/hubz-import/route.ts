@@ -31,7 +31,7 @@ export async function POST(request: Request) {
   const parsed = importRequestSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(
-      { error: "Pilih minimal 1 proyek untuk diimpor.", details: parsed.error.flatten() },
+      { error: "Select at least 1 project to import.", details: parsed.error.flatten() },
       { status: 400 }
     );
   }
