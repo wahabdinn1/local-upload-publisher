@@ -3,6 +3,10 @@ import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
 import { requireApiAuth } from "@/lib/auth";
 import { detectMimeType, resolveSafeMediaPath } from "@/lib/media/ffprobe";
+import {
+  isZeroCopyHubzStoragePath,
+  resolveVideoMediaFilePath,
+} from "@/features/hubz-importer/scanner";
 
 export async function GET(
   request: Request,
@@ -13,14 +17,16 @@ export async function GET(
 
   const { path: segments } = await context.params;
   const relPath = segments.join("/");
-  let fullPath: string;
+  let fullPath: string | null;
   try {
-    fullPath = resolveSafeMediaPath(relPath);
+    fullPath = isZeroCopyHubzStoragePath(relPath)
+      ? resolveVideoMediaFilePath(relPath)
+      : resolveSafeMediaPath(relPath);
   } catch {
     return NextResponse.json({ error: "Forbidden path" }, { status: 403 });
   }
 
-  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
+  if (!fullPath || !fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
     return NextResponse.json({ error: "File not found" }, { status: 404 });
   }
 

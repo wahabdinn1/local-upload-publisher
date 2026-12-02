@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { requireApiAuth } from "@/lib/auth";
 import { resolveSafeMediaPath } from "@/lib/media/ffprobe";
 import { prisma } from "@/lib/prisma";
+import { isZeroCopyHubzStoragePath } from "@/features/hubz-importer/scanner";
 
 export async function DELETE(
   _request: Request,
@@ -45,7 +46,8 @@ export async function DELETE(
 
   const { video } = result;
   for (const rel of [
-    video.storagePath,
+    // Never unlink original MP4 in HUBZ_PROJECTS_ROOT when using zero-copy storagePath
+    isZeroCopyHubzStoragePath(video.storagePath) ? null : video.storagePath,
     video.thumbnail9x16Path,
     video.thumbnail16x9Path,
     video.subtitlePath,

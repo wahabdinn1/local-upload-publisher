@@ -48,6 +48,7 @@ import { validateForPlatform } from "@/server/publishing/validation";
 type ComposerVideo = {
   id: string;
   sourceProjectSlug: string | null;
+  season?: string | null;
   originalName: string;
   thumbnail9x16Path: string | null;
   thumbnail16x9Path: string | null;
@@ -208,6 +209,7 @@ export function BatchComposerClient({
   const toggleSection = (id: SectionId) =>
     setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
   const [completedExpanded, setCompletedExpanded] = useState(false);
+  const [seasonFilter, setSeasonFilter] = useState<string>("ALL");
   const [videoSearch, setVideoSearch] = useState("");
   const [activeTabByVideo, setActiveTabByVideo] = useState<Record<string, string>>({});
   const [videoOrder, setVideoOrder] = useState<string[]>(() => {
@@ -274,16 +276,26 @@ export function BatchComposerClient({
     [readyEntries, selectedVideoIds]
   );
 
+  const availableSeasons = useMemo(() => {
+    const set = new Set<string>();
+    for (const { video } of readyEntries) {
+      if (video.season) set.add(video.season);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [readyEntries]);
+
   const filteredReadyEntries = useMemo(() => {
     const q = videoSearch.trim().toLowerCase();
-    if (!q) return readyEntries;
     return readyEntries.filter(({ video }) => {
+      if (seasonFilter !== "ALL" && video.season !== seasonFilter) return false;
+      if (!q) return true;
       const slug = (video.sourceProjectSlug ?? "").toLowerCase();
+      const season = (video.season ?? "").toLowerCase();
       const name = video.originalName.toLowerCase();
       const title = (video.kit?.titleVariants[0] ?? video.kit?.projectTitle ?? "").toLowerCase();
-      return slug.includes(q) || name.includes(q) || title.includes(q);
+      return slug.includes(q) || season.includes(q) || name.includes(q) || title.includes(q);
     });
-  }, [readyEntries, videoSearch]);
+  }, [readyEntries, seasonFilter, videoSearch]);
 
   function selectAllReady() {
     const ids = filteredReadyEntries.map((r) => r.video.id);
@@ -557,6 +569,36 @@ export function BatchComposerClient({
                     Clear
                   </Button>
                 </div>
+
+                {availableSeasons.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setSeasonFilter("ALL")}
+                      className={
+                        seasonFilter === "ALL"
+                          ? "h-7 rounded-base border-2 border-border bg-main px-2 text-[11px] font-bold text-main-foreground cursor-pointer"
+                          : "h-7 rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-muted-foreground hover:text-foreground cursor-pointer"
+                      }
+                    >
+                      All
+                    </button>
+                    {availableSeasons.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => setSeasonFilter(s)}
+                        className={
+                          seasonFilter === s
+                            ? "h-7 rounded-base border-2 border-border bg-main px-2 font-mono text-[11px] font-bold text-main-foreground cursor-pointer"
+                            : "h-7 rounded-base border border-border bg-secondary-background px-2 font-mono text-[11px] font-bold text-muted-foreground hover:text-foreground cursor-pointer"
+                        }
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {readyEntries.length > 5 && (
                   <div className="relative">

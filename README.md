@@ -1,37 +1,37 @@
 # Local Social Publisher
 
-Self-hosted local publishing studio for batch-importing short-form video kits, scheduling cross-platform uploads, and tracking performance across **YouTube Shorts**, **Facebook Reels / Page Video**, **Instagram Reels**, and **TikTok** (assisted workflow).
+Self-hosted local publishing studio for batch-importing short-form video kits, scheduling cross-platform uploads, and tracking performance across **YouTube Shorts**, **Facebook Reels / Page Video**, **Instagram Reels**, and **TikTok** (Direct Post, Inbox Drafts, or Assisted workflow).
 
-The web dashboard runs on `http://127.0.0.1:3000`, stores job state, metric snapshots, and AES-256-GCM encrypted OAuth tokens in local SQLite (WAL mode), and pairs with a standalone background worker that handles uploads, disconnect recovery, auto-comments, folder watching, status reconciliation, and an optional Cloudflare Quick Tunnel for Full HD Instagram Reels.
+The web dashboard runs on `http://127.0.0.1:3000`, stores job state, metric snapshots, and AES-256-GCM encrypted OAuth tokens in local SQLite (WAL mode with `PRAGMA foreign_keys = ON`), and pairs with a standalone background worker that handles uploads, disconnect recovery, auto-comments, folder watching, status reconciliation, and an optional Cloudflare Quick Tunnel for Full HD Instagram Reels.
 
 ## Features
 
-- **Project Kit Library (`/library`):** Scans one or more local project directories, imports MP4s, `.srt` subtitles, 9:16/16:9 covers, and `metadata.md` / `kit.json` in one click, and supports non-destructive **Sync all kits** / per-project **Refresh** (replaces changed MP4s by SHA-256 with `ffprobe` re-check while preserving job history and analytics, skipping videos mid-upload). Scales with filter tabs, search, collapsible imported list, and pagination.
-- **Per-Platform Batch Composer (`/compose`):** Select multiple reels, drag-and-drop to order, set a staggered Asia/Jakarta (WIB) cadence, and customize separate titles, descriptions/captions, and tags per platform across four tabs (**YouTube Shorts**, **Facebook**, **Instagram**, **Options & credits**) in a single batch submit. Automatically skips channels where a video is already published.
+- **Project Kit Library (`/library`):** Scans flat (`projects/<slug>`) and nested season folders (`projects/season-1/<slug>`, `projects/season-2/<slug>`, …) under `HUBZ_PROJECTS_ROOT`. Imports Hubz MP4s in **zero-copy mode** (`storagePath = hubz/<slug>` — playback and worker uploads read directly from the source project folder while thumbnails and `.srt` stay cached in `./media/`), includes 1-click **Free duplicate MP4s** to migrate legacy copies, fast-path **Sync all kits** (`size + mtime` skip for unchanged projects, zero disk re-parsing for already-imported kits), per-project **Refresh**, Season filter, search, and pagination.
+- **Per-Platform Batch Composer (`/compose`):** Select multiple reels (with Season filter and search), drag-and-drop to order, set a staggered Asia/Jakarta (WIB) cadence, and customize separate titles, descriptions/captions, and tags per platform across five tabs (**YouTube Shorts**, **Facebook**, **Instagram**, **TikTok**, **Options & credits**) in a single transactional batch submit. Automatically skips channels where a video is already published.
 - **Live Queue & Calendar (`/queue`, `/calendar`, `/history`):** Real-time upload throughput meter, **Retry all**, **Publish now** (including immediate publish for YouTube Studio scheduled videos), WIB **Reschedule**, 5-minute + 1-click remote status reconciliation, and actual-publish-date calendar sync.
-- **Cross-Platform Analytics (`/analytics`, `/analytics/[videoId]`):** Syncs live metrics from YouTube Data API v3 and Meta Graph API v22 (`views`, `likes`, `comments`, `reach`, `saves`, `shares`) every 30 minutes or on demand. Includes Platform Comparison bar charts, Stacked Area Views Trend (`Daily | Weekly | Monthly`), side-by-side **Video comparison** (check 2 to 4 videos), sortable/searchable/paginated leaderboard, and a dedicated detail page per video with MP4 preview and per-platform breakdowns.
+- **Cross-Platform Analytics (`/analytics`, `/analytics/compare`, `/analytics/[videoId]`):** Syncs live metrics from YouTube Data API v3, Meta Graph API v22, and TikTok Display API v2 (`views`, `likes`, `comments`, `reach`, `saves`, `shares`) every 30 minutes or on demand. Includes KPI sparklines, 2/3 **Views trend** (`Daily | Weekly | Monthly`) + 1/3 **Platform share** donut hero, a dedicated **Video comparison** page (`/analytics/compare`, 2–4 videos), sortable/searchable/paginated leaderboard, and a per-video detail page with zero-copy MP4 preview.
 - **Automation (`/settings` & worker):**
   - **Auto-Comment:** Idempotent first-comment posting after a video goes live on YouTube, Facebook, and Instagram, with status badges (`Commented`, `Skipped`, `Failed`) in History and Video Detail.
   - **Auto-Import Folder Watcher:** Optional 60-second background scan that imports newly rendered MP4s (once stable for 15s) and refreshes edited metadata kits automatically.
-  - **Instagram 1080p Full HD Tunnel:** Toggleable in `/settings`; runs an isolated HMAC-signed media server (`127.0.0.1:3001`) behind a local `cloudflared` Quick Tunnel with automatic 1080x1920 sweet-spot H.264/AAC normalization so Meta ingests crisp Full HD Reels without hitting `rupload` timeouts.
+  - **Instagram 1080p Full HD Tunnel:** Toggleable in `/settings`; runs an isolated HMAC-signed media server (`127.0.0.1:3001`) behind a local `cloudflared` Quick Tunnel (with `/health` liveness probing, automatic tunnel restart, 5m–15m backoff on Cloudflare `429` rate limits, and automatic fallback to direct `rupload.facebook.com` on `2207077` pull failures).
 
 ## Current Status
 
 | Area | Scope | Status |
 | --- | --- | --- |
-| Core Studio | Password gate, SQLite WAL + Prisma 7, multi-folder Kit Importer + full kit refresh, per-platform Batch Composer, Queue controls, Calendar, History, Settings, compact Accounts table, Neobrutalism Yellow Light/Dark responsive UI | Live |
+| Core Studio | Password gate, SQLite WAL + `foreign_keys = ON` via Prisma 7, nested-season & zero-copy Kit Importer + fast-path sync, Season filters, per-platform Batch Composer, Queue controls, Calendar, History, Settings, compact Accounts table, Neobrutalism Yellow Light/Dark responsive UI | Live |
 | YouTube Shorts | Google OAuth 2.0 (popup + CSRF/PKCE), 2 MiB chunked resumable upload with `Range` resume, anti-duplicate guard, native `publishAt` + Publish Now, custom thumbnails, `.srt` captions, first-comment, metrics sync | Live |
 | Facebook Reels & Page Video | Meta OAuth (popup + CSRF + long-lived Page tokens), `video_reels` via `rupload` with TCP backpressure, automatic Page Video fallback (`> 90s`), native scheduling, first-comment, metrics sync | Live |
-| Instagram Reels | Two live modes in `/settings`: Full HD 1080x1920 via auto-managed Cloudflare Quick Tunnel (`video_url` + custom 9:16 `cover_url` + H.264/bt709 normalization), or direct `rupload` fallback, first-comment, Graph v22 insights sync | Live |
-| Analytics & Automation | Daily/Weekly/Monthly stacked trends, 2-4 video side-by-side comparison, `/analytics/[videoId]` detail view, 30-min metrics sync, 60-sec Auto-Import watcher | Live |
-| TikTok | Assisted workflow (`ACTION_REQUIRED`, 1-click copy caption & pinned comment); direct Inbox Draft API (`video.upload`) deferred | Assisted |
+| Instagram Reels | Two live modes in `/settings`: Full HD 1080x1920 via auto-managed Cloudflare Quick Tunnel (`video_url` + custom 9:16 `cover_url` + H.264/bt709 normalization) with automatic `2207077` fallback to direct `rupload`, first-comment, Graph v22 insights sync | Live |
+| TikTok | TikTok Login Kit OAuth 2.0 (popup + CSRF + hex S256 PKCE), chunked `FILE_UPLOAD` for **Direct Post** (`video.publish`) and **Inbox Drafts** (`video.upload`), Display API v2 metrics sync (`video.list`), plus Assisted workflow fallback when disconnected | Live |
+| Analytics & Automation | KPI sparklines, Daily/Weekly/Monthly stacked trends, Platform share donut, `/analytics/compare` side-by-side view, `/analytics/[videoId]` detail view, 30-min metrics sync, 60-sec Auto-Import watcher | Live |
 
 ## Tech Stack
 
 - **Web App:** Next.js 16 (App Router, Turbopack, standalone output), React 19, TypeScript, Tailwind CSS v4
-- **UI & Charts:** `neobrutalism.dev` Yellow registry (`@base-ui/react`, `lucide-react`, `next-themes`, `sonner`, `recharts`)
-- **Database:** SQLite (WAL mode, `busy_timeout = 5000`) via Prisma ORM 7 + `@prisma/adapter-better-sqlite3`
-- **Worker:** Node.js ESM worker (`src/worker/main.ts`) with `tsx watch` in development and `esbuild` (`dist/worker/main.mjs`) in production
+- **UI & Charts:** `neobrutalism.dev` Yellow registry (`@base-ui/react`, `lucide-react`, `next-themes`, `sonner`, `recharts`, pure SVG KPI sparklines)
+- **Database:** SQLite (WAL mode, `timeout = 5000`, `PRAGMA foreign_keys = ON` per connection) via Prisma ORM 7 + `@prisma/adapter-better-sqlite3`
+- **Worker:** Node.js ESM worker (`src/worker/main.ts`) with `tsx watch` in development and `esbuild` (`dist/worker/main.mjs`) in production, with bounded HTTP timeouts across all external API calls
 - **Media & Tunnel:** `ffprobe` and `ffmpeg` (metadata inspection, YouTube thumbnail compression, Instagram H.264/AAC normalization) plus project-local `cloudflared` on isolated port `127.0.0.1:3001`
 
 ## Prerequisites
@@ -104,14 +104,34 @@ Set `HUBZ_PROJECTS_ROOT` in `.env` to one or more comma-separated directories:
 HUBZ_PROJECTS_ROOT=/path/to/video-projects,/path/to/more-projects
 ```
 
-Inside each `<slug>/` folder, the importer reads:
+Inside each `<slug>/` folder — either directly under a root (`projects/<slug>/`) or grouped one level deep by season (`projects/season-1/<slug>/`, `projects/season-2/<slug>/`) — the importer reads:
 
 - `out/<slug>.mp4` (or the first `.mp4` in `out/`)
 - `out/<slug>.srt` (optional subtitle track)
 - `publishing/thumbnail-9x16.png` and `publishing/thumbnail-16x9.png`
-- `publishing/kit.json` (optional structured manifest) or `publishing/metadata.md` (supports Indonesian and English kits, including clean title candidates, separate YouTube Shorts, Instagram Reels, and Facebook Page/Reels captions, YouTube Studio tags, CC BY 3.0 audio attribution, and pinned comment)
+- `publishing/kit.json` (optional structured manifest) or `publishing/metadata.md` (supports Indonesian and English kits, including clean title candidates, separate YouTube Shorts, Instagram Reels, Facebook Page/Reels, and TikTok captions, YouTube Studio tags, CC BY 3.0 audio attribution, and pinned comment)
 
-Importing copies assets into `./media/` and deduplicates by project slug and SHA-256 hash. Renaming or moving source folders later does not break already-imported videos or queued jobs.
+Hubz project imports use **zero-copy MP4 references** (`storagePath = hubz/<slug>`): playback (`/api/media/stream`) and worker uploads read directly from the source project folder (resolved dynamically across flat or season directories), while lightweight thumbnails and `.srt` files are copied into `./media/`. Deleting a zero-copy video in `/library` removes only the database record and cached thumbnails/subtitles, never the source MP4. Manual MP4 uploads still store files in `./media/videos/`.
+
+## TikTok OAuth Setup
+
+1. In the [TikTok for Developers](https://developers.tiktok.com/) portal, create an app and enable **Login Kit**, **Content Posting API**, and (optionally) **Display API**.
+2. Add the redirect URI:
+
+```text
+http://localhost:3000/api/oauth/tiktok/callback
+```
+
+3. Request the scopes you need (`user.info.basic`, `video.upload` for Inbox Drafts, `video.publish` for Direct Post, `video.list` for Analytics). Note that unaudited sandbox apps restrict Direct Post visibility to `SELF_ONLY` (Private) until approved.
+4. Copy **Client Key** and **Client Secret** into `.env`:
+
+```dotenv
+TIKTOK_CLIENT_KEY=your-client-key
+TIKTOK_CLIENT_SECRET=your-client-secret
+TIKTOK_REDIRECT_URI=http://localhost:3000/api/oauth/tiktok/callback
+```
+
+5. Restart `pnpm dev:all`, open `/accounts`, and click **Connect TikTok**. If no TikTok account is connected, TikTok jobs fall back cleanly to Assisted Mode (`ACTION_REQUIRED`).
 
 ## YouTube OAuth Setup
 
@@ -168,7 +188,7 @@ Meta's direct binary upload endpoint (`rupload.facebook.com/ig-api-upload`) enfo
 
 Switch between two delivery modes live in `/settings`:
 
-- **Full HD 1080x1920 mode (recommended):** Enable **Instagram Full HD Tunnel**. The worker starts an isolated HMAC-signed media server on `127.0.0.1:3001` (`HEAD`, `GET`, and `206 Range`) behind a local `cloudflared` Quick Tunnel, runs a sweet-spot H.264/AAC normalization pass (`1080x1920`, `yuv420p`, `bt709` `tv`, CRF 19, `maxrate 6000k`, `-g 60`, AAC `128k` `48kHz`, `+faststart`) when the source MP4 has non-standard color range or excessive bitrate, and passes signed `video_url` + 9:16 `cover_url` to Meta.
+- **Full HD 1080x1920 mode (recommended):** Enable **Instagram Full HD Tunnel** (or configure a permanent `https://` Named Tunnel in **Public Media Base URL**). The worker starts an isolated HMAC-signed media server on `127.0.0.1:3001` (`HEAD`, `GET`, and `206 Range`) behind a local `cloudflared` Quick Tunnel, checks `/health` liveness and automatically restarts dead tunnels (with 5m–15m backoff on Cloudflare `429` rate limits), runs a sweet-spot H.264/AAC normalization pass (`1080x1920`, `yuv420p`, `bt709` `tv`, CRF 19, `maxrate 6000k`, `-g 60`, AAC `128k` `48kHz`, `+faststart`) when needed, and passes signed `video_url` + 9:16 `cover_url` to Meta. If a public pull fails (e.g. `2207077`), the adapter falls back automatically to direct `rupload` in the same attempt.
 - **Direct `rupload` mode (tunnel off):** Runs without a public URL by normalizing the clip (`<= 4.2 MB`, `yuv420p`, `-g 60`, `+faststart`) to finish within Meta's 30-second transfer window.
 
 ## Platform Validation Rules
@@ -178,7 +198,7 @@ Switch between two delivery modes live in `/settings`:
 | YouTube Shorts | Up to 180s | Native `publishAt` (worker uploads when `READY`) | Title max 100 chars, description max 5,000 chars, tags max 500 chars, category configurable in `/settings`, default 100 inserts/day |
 | Facebook Reels | 3s to 90s (strict) | Native `scheduled_publish_time` (10m to 29d) | Videos over 90s fall back to Page Video (`/{page-id}/videos`, 10m to 180d native schedule), 30 Reels/24h |
 | Instagram Reels | 3s to 15m | Local worker trigger at scheduled WIB time | Caption max 2,200 chars (no separate API title field), Full HD tunnel or direct `rupload`, 100 posts/24h |
-| TikTok | Creator-defined | Assisted workflow (`ACTION_REQUIRED`) | 1-click copy caption and pinned comment for TikTok Web Scheduler |
+| TikTok | 3s to 10m recommended | Local worker trigger (`DIRECT_POST` / `INBOX_DRAFT`) or Assisted fallback | Caption max 2,200 chars, single-chunk (`<= 64 MiB`) or 10 MiB chunked `FILE_UPLOAD`, sandbox apps default to `SELF_ONLY` |
 
 ## Scripts
 
@@ -189,15 +209,17 @@ pnpm worker:dev     # Background worker with tsx watch
 pnpm db:generate    # Regenerate Prisma client
 pnpm db:migrate-dev # Apply SQLite migrations in development
 pnpm lint           # ESLint check
-pnpm test           # 50 unit tests (analytics, automation, composer, parser, platforms, tunnel)
+pnpm test           # 76 unit tests (analytics, automation, composer, parser, platforms, tunnel, hardening)
 pnpm build          # Production Next.js standalone build
 pnpm worker:build   # Bundle worker to dist/worker/main.mjs via esbuild
 ```
 
 ## Security Model
 
-- Web UI binds to `127.0.0.1` and requires an HMAC-signed `HttpOnly` session cookie.
+- Web UI binds to `127.0.0.1` and requires an HMAC-signed `HttpOnly` session cookie (with matching `secure` attributes on login and logout).
 - OAuth tokens are encrypted at rest with AES-256-GCM (`TOKEN_ENCRYPTION_KEY_BASE64`) and never exposed to client components or logs.
-- OAuth flows enforce HMAC-signed CSRF `state` cookies (plus PKCE `S256` on Google) and origin-checked `postMessage` for popup completion.
-- Cloudflare Quick Tunnel exposes only the isolated media port (`127.0.0.1:3001`), where every URL requires a valid expiring HMAC signature (`403` otherwise); the dashboard on port `3000` is never exposed.
+- OAuth flows enforce HMAC-signed CSRF `state` cookies (plus PKCE `S256` on Google and TikTok) and origin-checked `postMessage` for popup completion.
+- `publicMediaBaseUrl` in `/settings` only accepts empty or public `https://` URLs (blocks `http://`, embedded credentials, `localhost`, and private/link-local IP ranges).
+- Zero-copy media streaming (`hubz/<slug>`) validates slugs strictly against `[a-zA-Z0-9._-]+` and resolves only inside configured `HUBZ_PROJECTS_ROOT` directories.
+- Cloudflare Quick Tunnel exposes only the isolated media port (`127.0.0.1:3001`), where every URL requires a valid expiring HMAC signature bound to asset `kind` (`403` otherwise); the dashboard on port `3000` is never exposed.
 - `.env*`, `/data/`, `/media/`, and `*.db*` are excluded via `.gitignore` so credentials, encrypted tokens, and local video files stay out of Git history.

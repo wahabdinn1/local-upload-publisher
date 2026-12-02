@@ -10,6 +10,7 @@ import { getEnv, getMediaRoot } from "@/lib/env";
 import { detectMimeType, probeMediaFile } from "@/lib/media/ffprobe";
 import { prisma } from "@/lib/prisma";
 import { safeJsonParse } from "@/lib/utils";
+import { getHubzSeasonMap } from "@/features/hubz-importer/scanner";
 
 export async function GET(request: Request) {
   const denied = await requireApiAuth();
@@ -32,9 +33,12 @@ export async function GET(request: Request) {
     },
   });
 
+  const seasonBySlug = getHubzSeasonMap();
+
   return NextResponse.json({
     videos: videos.map((v) => ({
       ...v,
+      season: v.sourceProjectSlug ? (seasonBySlug.get(v.sourceProjectSlug) ?? null) : null,
       kit: safeJsonParse(v.importedKitJson),
       jobCount: v._count.jobs,
       publishedPlatforms: Array.from(new Set(v.jobs.map((j) => j.platform))),

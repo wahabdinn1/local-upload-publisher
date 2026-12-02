@@ -72,10 +72,11 @@ export function parseHubzMetadataMarkdown(markdown: string): ParsedHubzKit {
 
   const explicitYtTitle = extractCodeBlockAfterHeading(
     markdown,
-    /###\s+YouTube Shorts[^\r\n]*(?:Judul\s+Terpilih|\(Judul\b)[^\r\n]*/i
+    /###\s+YouTube Shorts[^\r\n]*(?:Judul|\(Judul\b)[^\r\n]*/i
   );
   if (explicitYtTitle) {
-    pushTitle(explicitYtTitle.split(/\r?\n/)[0] ?? "");
+    // One title variant per line inside the single ```text block.
+    for (const line of explicitYtTitle.split(/\r?\n/)) pushTitle(line);
   }
 
   const ytPackageMatch = markdown.match(

@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { safeJsonParse } from "@/lib/utils";
 import type { ParsedHubzKit } from "@/features/hubz-importer/parser";
+import { getHubzSeasonMap } from "@/features/hubz-importer/scanner";
 import { BatchComposerClient } from "@/features/composer/batch-composer-client";
 
 export const dynamic = "force-dynamic";
@@ -34,9 +35,12 @@ export default async function ComposePage({
     }),
   ]);
 
+  const seasonBySlug = getHubzSeasonMap();
+
   const serializedVideos = videos.map((v) => ({
     id: v.id,
     sourceProjectSlug: v.sourceProjectSlug,
+    season: v.sourceProjectSlug ? (seasonBySlug.get(v.sourceProjectSlug) ?? null) : null,
     originalName: v.originalName,
     thumbnail9x16Path: v.thumbnail9x16Path,
     thumbnail16x9Path: v.thumbnail16x9Path,

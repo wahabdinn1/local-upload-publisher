@@ -1,7 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { safeJsonParse } from "@/lib/utils";
 import type { ParsedHubzKit } from "@/features/hubz-importer/parser";
-import { scanHubzProjects } from "@/features/hubz-importer/scanner";
+import { getHubzSeasonMap, scanHubzProjects } from "@/features/hubz-importer/scanner";
 import { LibraryClient } from "@/features/library/library-client";
 
 export const dynamic = "force-dynamic";
@@ -21,9 +21,15 @@ export default async function LibraryPage() {
     scanHubzProjects(),
   ]);
 
+  const seasonBySlug = new Map(scan.projects.map((p) => [p.slug, p.season]));
+  const fallbackSeasons = seasonBySlug.size === 0 ? getHubzSeasonMap() : null;
+
   const initialVideos = videos.map((v) => ({
     id: v.id,
     sourceProjectSlug: v.sourceProjectSlug,
+    season: v.sourceProjectSlug
+      ? (seasonBySlug.get(v.sourceProjectSlug) ?? fallbackSeasons?.get(v.sourceProjectSlug) ?? null)
+      : null,
     originalName: v.originalName,
     storagePath: v.storagePath,
     thumbnail9x16Path: v.thumbnail9x16Path,

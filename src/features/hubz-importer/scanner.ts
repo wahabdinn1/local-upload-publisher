@@ -9,14 +9,26 @@ import {
   resolveSafeMediaPath,
 } from "@/lib/media/ffprobe";
 import { prisma } from "@/lib/prisma";
+import { safeJsonParse } from "@/lib/utils";
 import {
   ParsedHubzKit,
   parseHubzKitJson,
   parseHubzMetadataMarkdown,
 } from "./parser";
 
+export const HUBZ_ZERO_COPY_PREFIX = "hubz/";
+
+export function isZeroCopyHubzStoragePath(storagePath: string): boolean {
+  return storagePath.startsWith(HUBZ_ZERO_COPY_PREFIX);
+}
+
+export function buildZeroCopyStoragePath(slug: string): string {
+  return `${HUBZ_ZERO_COPY_PREFIX}${slug}`;
+}
+
 export type ScannedHubzProject = {
   slug: string;
+  season: string | null;
   videoFileName: string;
   videoSizeBytes: number;
   videoMtimeMs: number;
@@ -55,6 +67,20 @@ function findPrimarySrt(outDir: string, slug: string): string | null {
   return files.length > 0 ? path.join(outDir, files[0]) : null;
 }
 
+function getProjectKitFileMtimeMs(publishingDir: string): number | null {
+  for (const name of ["kit.json", "metadata.md"]) {
+    const filePath = path.join(/*turbopackIgnore: true*/ publishingDir, name);
+    try {
+      if (fs.existsSync(/*turbopackIgnore: true*/ filePath)) {
+        return fs.statSync(/*turbopackIgnore: true*/ filePath).mtimeMs;
+      }
+    } catch {
+      // ignore stat failure
+    }
+  }
+  return null;
+}
+
 function readProjectKit(publishingDir: string): ParsedHubzKit | null {
   const kitJsonPath = path.join(publishingDir, "kit.json");
   if (fs.existsSync(kitJsonPath)) {
@@ -71,6 +97,159 @@ function readProjectKit(publishingDir: string): ParsedHubzKit | null {
   return null;
 }
 
+export type DiscoveredHubzProject = {
+  slug: string;
+  season: string | null;
+  projectDir: string;
+  mp4Path: string;
+};
+
+/**
+ * Discovers Hubz video project folders under each configured root, supporting both:
+ * - flat layout:    <root>/<slug>/out/*.mp4
+ * - grouped layout: <root>/<season>/<slug>/out/*.mp4 (e.g. projects/season-1/<ep>, projects/season-2/<ep>)
+ */
+export function discoverHubzProjectDirs(roots: string[]): DiscoveredHubzProject[] {
+  const seenSlugs = new Set<string>();
+  const discovered: DiscoveredHubzProject[] = [];
+
+  for (const currentRoot of roots) {
+    if (!fs.existsSync(/*turbopackIgnore: true*/ currentRoot)) continue;
+    const entries = fs
+      .readdirSync(/*turbopackIgnore: true*/ currentRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      const directDir = path.join(currentRoot, entry.name);
+      const directMp4 = findPrimaryMp4(path.join(directDir, "out"), entry.name);
+      if (directMp4) {
+        if (!seenSlugs.has(entry.name)) {
+          seenSlugs.add(entry.name);
+          discovered.push({
+            slug: entry.name,
+            season: null,
+            projectDir: directDir,
+            mp4Path: directMp4,
+          });
+        }
+        continue;
+      }
+
+      let nestedEntries: fs.Dirent[];
+      try {
+        nestedEntries = fs
+          .readdirSync(/*turbopackIgnore: true*/ directDir, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+          .sort((a, b) => a.name.localeCompare(b.name));
+      } catch {
+        continue;
+      }
+
+      for (const nested of nestedEntries) {
+        const slug = nested.name;
+        if (seenSlugs.has(slug)) continue;
+        const nestedDir = path.join(directDir, slug);
+        const nestedMp4 = findPrimaryMp4(path.join(nestedDir, "out"), slug);
+        if (!nestedMp4) continue;
+
+        seenSlugs.add(slug);
+        discovered.push({
+          slug,
+          season: entry.name,
+          projectDir: nestedDir,
+          mp4Path: nestedMp4,
+        });
+      }
+    }
+  }
+
+  return discovered;
+}
+
+export function findHubzProjectDirBySlug(
+  roots: string[],
+  slug: string,
+  opts?: { requireMp4?: boolean }
+): string | null {
+  if (!isValidProjectSlug(slug)) return null;
+  const requireMp4 = Boolean(opts?.requireMp4);
+  const matchesDir = (dir: string) => {
+    if (!fs.existsSync(/*turbopackIgnore: true*/ dir)) return false;
+    try {
+      if (!fs.statSync(/*turbopackIgnore: true*/ dir).isDirectory()) return false;
+    } catch {
+      return false;
+    }
+    return requireMp4 ? Boolean(findPrimaryMp4(path.join(dir, "out"), slug)) : true;
+  };
+
+  for (const currentRoot of roots) {
+    if (!fs.existsSync(/*turbopackIgnore: true*/ currentRoot)) continue;
+    const directDir = path.join(currentRoot, slug);
+    if (matchesDir(directDir)) return directDir;
+
+    let groupDirs: fs.Dirent[];
+    try {
+      groupDirs = fs
+        .readdirSync(/*turbopackIgnore: true*/ currentRoot, { withFileTypes: true })
+        .filter((d) => d.isDirectory() && !d.name.startsWith("."))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      continue;
+    }
+
+    for (const group of groupDirs) {
+      const nestedDir = path.join(currentRoot, group.name, slug);
+      if (matchesDir(nestedDir)) return nestedDir;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Resolves a Video.storagePath (either zero-copy "hubz/<slug>" or MEDIA_ROOT-relative
+ * "videos/<uuid>.mp4") to an absolute file path on disk within allowlisted roots.
+ */
+export function resolveVideoMediaFilePath(
+  storagePath: string,
+  sourceProjectSlug?: string | null,
+  roots: string[] = getHubzProjectsRoots()
+): string | null {
+  if (isZeroCopyHubzStoragePath(storagePath)) {
+    const slug = storagePath.slice(HUBZ_ZERO_COPY_PREFIX.length);
+    const projectDir = findHubzProjectDirBySlug(roots, slug, { requireMp4: true });
+    if (!projectDir) return null;
+    return findPrimaryMp4(path.join(projectDir, "out"), slug);
+  }
+
+  const safePath = resolveSafeMediaPath(storagePath);
+  if (fs.existsSync(/*turbopackIgnore: true*/ safePath)) {
+    return safePath;
+  }
+
+  if (sourceProjectSlug) {
+    const projectDir = findHubzProjectDirBySlug(roots, sourceProjectSlug, { requireMp4: true });
+    if (projectDir) {
+      const fallbackMp4 = findPrimaryMp4(path.join(projectDir, "out"), sourceProjectSlug);
+      if (fallbackMp4) return fallbackMp4;
+    }
+  }
+
+  return safePath;
+}
+
+export function getHubzSeasonMap(
+  roots: string[] = getHubzProjectsRoots()
+): Map<string, string | null> {
+  const map = new Map<string, string | null>();
+  for (const item of discoverHubzProjectDirs(roots)) {
+    map.set(item.slug, item.season);
+  }
+  return map;
+}
+
 export async function scanHubzProjects(): Promise<{
   rootPath: string;
   exists: boolean;
@@ -85,54 +264,71 @@ export async function scanHubzProjects(): Promise<{
 
   const existingVideos = await prisma.video.findMany({
     where: { sourceProjectSlug: { not: null } },
-    select: { id: true, sourceProjectSlug: true },
+    select: {
+      id: true,
+      sourceProjectSlug: true,
+      sizeBytes: true,
+      subtitlePath: true,
+      thumbnail9x16Path: true,
+      thumbnail16x9Path: true,
+      importedKitJson: true,
+      updatedAt: true,
+    },
   });
   const importedBySlug = new Map(
     existingVideos
       .filter((v) => v.sourceProjectSlug)
-      .map((v) => [v.sourceProjectSlug!, v.id])
+      .map((v) => [v.sourceProjectSlug!, v])
   );
 
-  const seenSlugs = new Set<string>();
   const projects: ScannedHubzProject[] = [];
 
-  for (const currentRoot of existingRoots) {
-    const entries = fs
-      .readdirSync(currentRoot, { withFileTypes: true })
-      .filter((d) => d.isDirectory())
-      .sort((a, b) => a.name.localeCompare(b.name));
+  for (const item of discoverHubzProjectDirs(existingRoots)) {
+    const { slug, season, projectDir, mp4Path } = item;
+    const importedRow = importedBySlug.get(slug);
 
-    for (const entry of entries) {
-      const slug = entry.name;
-      if (seenSlugs.has(slug)) continue;
-      const projectDir = path.join(currentRoot, slug);
-      const outDir = path.join(projectDir, "out");
-      const publishingDir = path.join(projectDir, "publishing");
-
-      const mp4Path = findPrimaryMp4(outDir, slug);
-      if (!mp4Path) continue;
-
-      seenSlugs.add(slug);
-      const srtPath = findPrimarySrt(outDir, slug);
-      const thumb9x16 = path.join(publishingDir, "thumbnail-9x16.png");
-      const thumb16x9 = path.join(publishingDir, "thumbnail-16x9.png");
-      const kit = readProjectKit(publishingDir);
-      const stat = fs.statSync(/*turbopackIgnore: true*/ mp4Path);
-
+    if (importedRow) {
+      // Zero disk-parse fast path for already-imported projects
+      const kit = safeJsonParse<ParsedHubzKit>(importedRow.importedKitJson);
       projects.push({
         slug,
+        season,
         videoFileName: path.basename(mp4Path),
-        videoSizeBytes: stat.size,
-        videoMtimeMs: stat.mtimeMs,
-        hasSubtitle: Boolean(srtPath),
-        hasThumb9x16: fs.existsSync(thumb9x16),
-        hasThumb16x9: fs.existsSync(thumb16x9),
+        videoSizeBytes: importedRow.sizeBytes,
+        videoMtimeMs: importedRow.updatedAt.getTime(),
+        hasSubtitle: Boolean(importedRow.subtitlePath),
+        hasThumb9x16: Boolean(importedRow.thumbnail9x16Path),
+        hasThumb16x9: Boolean(importedRow.thumbnail16x9Path),
         hasMetadata: Boolean(kit),
         kit,
-        alreadyImported: importedBySlug.has(slug),
-        importedVideoId: importedBySlug.get(slug) ?? null,
+        alreadyImported: true,
+        importedVideoId: importedRow.id,
       });
+      continue;
     }
+
+    const outDir = path.join(projectDir, "out");
+    const publishingDir = path.join(projectDir, "publishing");
+    const srtPath = findPrimarySrt(outDir, slug);
+    const thumb9x16 = path.join(publishingDir, "thumbnail-9x16.png");
+    const thumb16x9 = path.join(publishingDir, "thumbnail-16x9.png");
+    const kit = readProjectKit(publishingDir);
+    const stat = fs.statSync(/*turbopackIgnore: true*/ mp4Path);
+
+    projects.push({
+      slug,
+      season,
+      videoFileName: path.basename(mp4Path),
+      videoSizeBytes: stat.size,
+      videoMtimeMs: stat.mtimeMs,
+      hasSubtitle: Boolean(srtPath),
+      hasThumb9x16: fs.existsSync(thumb9x16),
+      hasThumb16x9: fs.existsSync(thumb16x9),
+      hasMetadata: Boolean(kit),
+      kit,
+      alreadyImported: false,
+      importedVideoId: null,
+    });
   }
 
   projects.sort((a, b) => a.slug.localeCompare(b.slug));
@@ -155,20 +351,10 @@ export async function countUnimportedHubzProjects(): Promise<number> {
     existingVideos.map((v) => v.sourceProjectSlug).filter((s): s is string => Boolean(s))
   );
 
-  const seen = new Set<string>();
   let unimported = 0;
-
-  for (const currentRoot of roots) {
-    const entries = fs.readdirSync(currentRoot, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const slug = entry.name;
-      if (seen.has(slug) || importedSlugs.has(slug)) continue;
-      const outDir = path.join(currentRoot, slug, "out");
-      if (findPrimaryMp4(outDir, slug)) {
-        seen.add(slug);
-        unimported += 1;
-      }
+  for (const item of discoverHubzProjectDirs(roots)) {
+    if (!importedSlugs.has(item.slug)) {
+      unimported += 1;
     }
   }
 
@@ -206,17 +392,12 @@ export async function importHubzProjects(slugs: string[]) {
       continue;
     }
 
-    const matchedRoot = roots.find((r) => {
-      const candidateOut = path.join(r, slug, "out");
-      return Boolean(findPrimaryMp4(candidateOut, slug));
-    });
-
-    if (!matchedRoot) {
+    const projectDir = findHubzProjectDirBySlug(roots, slug, { requireMp4: true });
+    if (!projectDir) {
       imported.push({ slug, videoId: "", status: "error", message: "No MP4 found in out/" });
       continue;
     }
 
-    const projectDir = path.join(matchedRoot, slug);
     const outDir = path.join(projectDir, "out");
     const publishingDir = path.join(projectDir, "publishing");
     const mp4Path = findPrimaryMp4(outDir, slug)!;
@@ -256,7 +437,8 @@ export async function importHubzProjects(slugs: string[]) {
     };
 
     try {
-      const storagePath = copyTracked(mp4Path, "videos", ".mp4");
+      // Zero-copy MP4: stream & upload directly from the original Hubz project folder
+      const storagePath = buildZeroCopyStoragePath(slug);
       const srtPath = findPrimarySrt(outDir, slug);
       const thumb9x16Src = path.join(publishingDir, "thumbnail-9x16.png");
       const thumb16x9Src = path.join(publishingDir, "thumbnail-16x9.png");
@@ -276,7 +458,7 @@ export async function importHubzProjects(slugs: string[]) {
         data: {
           sourceProjectSlug: slug,
           originalName: path.basename(mp4Path),
-          storedName: path.basename(storagePath),
+          storedName: path.basename(mp4Path),
           storagePath,
           thumbnail9x16Path,
           thumbnail16x9Path,
@@ -455,6 +637,9 @@ export async function refreshImportedHubzMetadata(
     },
   });
 
+  const discoveredBySlug = new Map(
+    discoverHubzProjectDirs(roots).map((item) => [item.slug, item])
+  );
   const results: RefreshMetadataItemResult[] = [];
   let updated = 0;
   let unchanged = 0;
@@ -464,23 +649,27 @@ export async function refreshImportedHubzMetadata(
     const slug = video.sourceProjectSlug;
     if (!slug || !isValidProjectSlug(slug)) continue;
 
-    const matchedRoot = roots.find((r) =>
-      fs.existsSync(/*turbopackIgnore: true*/ path.join(r, slug))
-    );
-    if (!matchedRoot) {
+    const discovered = discoveredBySlug.get(slug);
+    const projectDir = discovered?.projectDir ?? findHubzProjectDirBySlug(roots, slug);
+    if (!projectDir) {
       missing += 1;
       results.push({ slug, videoId: video.id, status: "missing", changedFields: [] });
       continue;
     }
 
-    const projectDir = path.join(matchedRoot, slug);
     const outDir = path.join(projectDir, "out");
     const publishingDir = path.join(projectDir, "publishing");
 
-    const nextKit = readProjectKit(publishingDir);
-    const kitChanged = hasHubzKitChanged(video.importedKitJson, nextKit);
+    const kitFileMtimeMs = skipUnchangedMtime ? getProjectKitFileMtimeMs(publishingDir) : null;
+    const skipKitParse =
+      skipUnchangedMtime &&
+      Boolean(video.importedKitJson) &&
+      kitFileMtimeMs !== null &&
+      kitFileMtimeMs <= video.updatedAt.getTime();
+    const nextKit = skipKitParse ? null : readProjectKit(publishingDir);
+    const kitChanged = skipKitParse ? false : hasHubzKitChanged(video.importedKitJson, nextKit);
 
-    const mp4Src = findPrimaryMp4(outDir, slug);
+    const mp4Src = discovered?.mp4Path ?? findPrimaryMp4(outDir, slug);
     const hasProcessingJob = video.jobs.length > 0;
     let videoUpdateData: Record<string, unknown> | null = null;
     const newlyCopiedFullPaths: string[] = [];
@@ -491,13 +680,16 @@ export async function refreshImportedHubzMetadata(
         const stat = fs.statSync(/*turbopackIgnore: true*/ mp4Src);
         const isStable = minStabilityMs <= 0 || nowMs - stat.mtimeMs >= minStabilityMs;
         if (stat.size > 0 && isStable) {
-          let existingFullPath: string | null = null;
-          let existingFileExists = false;
-          try {
-            existingFullPath = resolveSafeMediaPath(video.storagePath);
-            existingFileExists = fs.existsSync(/*turbopackIgnore: true*/ existingFullPath);
-          } catch {
-            existingFileExists = false;
+          const isZeroCopy = isZeroCopyHubzStoragePath(video.storagePath);
+          let legacyCopyPath: string | null = null;
+          let existingFileExists = isZeroCopy;
+          if (!isZeroCopy) {
+            try {
+              legacyCopyPath = resolveSafeMediaPath(video.storagePath);
+              existingFileExists = fs.existsSync(/*turbopackIgnore: true*/ legacyCopyPath);
+            } catch {
+              existingFileExists = false;
+            }
           }
 
           const unchangedByStat =
@@ -519,11 +711,10 @@ export async function refreshImportedHubzMetadata(
                 );
               } else {
                 const probe = await probeMediaFile(mp4Src);
-                const nextStoragePath = copyAssetToMedia(mp4Src, "videos", ".mp4");
-                newlyCopiedFullPaths.push(resolveSafeMediaPath(nextStoragePath));
+                const nextStoragePath = buildZeroCopyStoragePath(slug);
                 videoUpdateData = {
                   originalName: path.basename(mp4Src),
-                  storedName: path.basename(nextStoragePath),
+                  storedName: path.basename(mp4Src),
                   storagePath: nextStoragePath,
                   mimeType: detectMimeType(mp4Src),
                   sizeBytes: stat.size,
@@ -535,8 +726,8 @@ export async function refreshImportedHubzMetadata(
                   audioCodec: probe.audioCodec,
                   checksumSha256: nextChecksumSha256,
                 };
-                if (existingFullPath && existingFileExists) {
-                  oldFullPathsToRemove.push(existingFullPath);
+                if (legacyCopyPath && existingFileExists) {
+                  oldFullPathsToRemove.push(legacyCopyPath);
                 }
               }
             }
@@ -655,4 +846,84 @@ export async function refreshImportedHubzMetadata(
     missing,
     results,
   };
+}
+
+/**
+ * Converts legacy Hubz-imported Video rows (which previously copied MP4s into
+ * media/videos/) to zero-copy "hubz/<slug>" paths and removes the redundant
+ * local MP4 copies once verified against the source folder.
+ */
+export async function reclaimDuplicateHubzMedia(): Promise<{
+  converted: number;
+  bytesFreed: number;
+  skipped: number;
+}> {
+  const roots = getHubzProjectsRoots();
+  const discoveredBySlug = new Map(
+    discoverHubzProjectDirs(roots).map((item) => [item.slug, item])
+  );
+
+  const legacyVideos = await prisma.video.findMany({
+    where: {
+      sourceProjectSlug: { not: null },
+      storagePath: { startsWith: "videos/" },
+    },
+    select: {
+      id: true,
+      sourceProjectSlug: true,
+      storagePath: true,
+      jobs: {
+        where: { status: "PROCESSING" },
+        select: { id: true },
+        take: 1,
+      },
+    },
+  });
+
+  let converted = 0;
+  let bytesFreed = 0;
+  let skipped = 0;
+
+  for (const video of legacyVideos) {
+    const slug = video.sourceProjectSlug;
+    if (!slug || !isValidProjectSlug(slug) || video.jobs.length > 0) {
+      skipped += 1;
+      continue;
+    }
+
+    const discovered = discoveredBySlug.get(slug);
+    if (!discovered?.mp4Path || !fs.existsSync(/*turbopackIgnore: true*/ discovered.mp4Path)) {
+      skipped += 1;
+      continue;
+    }
+
+    let legacyFullPath: string;
+    try {
+      legacyFullPath = resolveSafeMediaPath(video.storagePath);
+    } catch {
+      skipped += 1;
+      continue;
+    }
+
+    await prisma.video.update({
+      where: { id: video.id },
+      data: {
+        storagePath: buildZeroCopyStoragePath(slug),
+        storedName: path.basename(discovered.mp4Path),
+      },
+    });
+
+    try {
+      if (fs.existsSync(/*turbopackIgnore: true*/ legacyFullPath)) {
+        const stat = fs.statSync(/*turbopackIgnore: true*/ legacyFullPath);
+        fs.rmSync(/*turbopackIgnore: true*/ legacyFullPath, { force: true });
+        bytesFreed += stat.size;
+      }
+    } catch {
+      // Non-fatal; DB already points at zero-copy path
+    }
+    converted += 1;
+  }
+
+  return { converted, bytesFreed, skipped };
 }

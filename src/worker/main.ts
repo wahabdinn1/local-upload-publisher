@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { resolveVideoMediaFilePath } from "../features/hubz-importer/scanner";
 import { getEnv } from "../lib/env";
 import { resolveSafeMediaPath } from "../lib/media/ffprobe";
 import { prisma } from "../lib/prisma";
@@ -158,9 +159,19 @@ async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextDu
       unknown
     >;
 
+    const resolvedFilePath = resolveVideoMediaFilePath(
+      job.video.storagePath,
+      job.video.sourceProjectSlug
+    );
+    if (!resolvedFilePath) {
+      throw new Error(
+        `Source MP4 not found for "${job.video.sourceProjectSlug ?? job.video.originalName}". Ensure the project folder exists under HUBZ_PROJECTS_ROOT.`
+      );
+    }
+
     const result = await adapter.publishOrSchedule({
       jobId: job.id,
-      filePath: resolveSafeMediaPath(job.video.storagePath),
+      filePath: resolvedFilePath,
       durationMs: job.video.durationMs,
       width: job.video.width,
       height: job.video.height,

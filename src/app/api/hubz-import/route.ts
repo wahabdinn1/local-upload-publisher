@@ -3,6 +3,7 @@ import { z } from "zod";
 import { requireApiAuth } from "@/lib/auth";
 import {
   importHubzProjects,
+  reclaimDuplicateHubzMedia,
   refreshImportedHubzMetadata,
   scanHubzProjects,
 } from "@/features/hubz-importer/scanner";
@@ -13,6 +14,7 @@ const importRequestSchema = z.object({
 
 const refreshRequestSchema = z.object({
   slugs: z.array(z.string().min(1)).optional(),
+  action: z.enum(["refresh", "reclaim-duplicates"]).optional(),
 });
 
 export async function GET() {
@@ -53,6 +55,14 @@ export async function PATCH(request: Request) {
     );
   }
 
-  const summary = await refreshImportedHubzMetadata(parsed.data.slugs);
+  if (parsed.data.action === "reclaim-duplicates") {
+    const result = await reclaimDuplicateHubzMedia();
+    return NextResponse.json(result);
+  }
+
+  const isBulkSync = !parsed.data.slugs || parsed.data.slugs.length === 0;
+  const summary = await refreshImportedHubzMetadata(parsed.data.slugs, {
+    skipUnchangedMtime: isBulkSync,
+  });
   return NextResponse.json(summary);
 }

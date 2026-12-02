@@ -4,6 +4,7 @@ import http from "node:http";
 import { verifySignedMediaAsset } from "../lib/crypto";
 import { detectMimeType, resolveSafeMediaPath } from "../lib/media/ffprobe";
 import { prisma } from "../lib/prisma";
+import { resolveVideoMediaFilePath } from "../features/hubz-importer/scanner";
 
 export const TUNNEL_URL_SETTING_KEY = "worker.activeTunnelUrl";
 export const TUNNEL_STATUS_SETTING_KEY = "worker.tunnelStatus";
@@ -168,22 +169,23 @@ export function createSignedMediaHttpServer(
           res.writeHead(404).end();
           return;
         }
-        let rel: string | null = video.storagePath;
+        let fullPath: string | null = null;
         if (kind === "cover") {
-          rel = video.thumbnail9x16Path;
+          fullPath = video.thumbnail9x16Path
+            ? resolveSafeMediaPath(video.thumbnail9x16Path)
+            : null;
         } else if (kind === "ig-hd") {
-          const candidateRel = `derivatives/ig-hd-${assetId}.mp4`;
-          const candidatePath = resolveSafeMediaPath(candidateRel);
-          rel = fs.existsSync(/*turbopackIgnore: true*/ candidatePath)
-            ? candidateRel
-            : video.storagePath;
+          const candidatePath = resolveSafeMediaPath(`derivatives/ig-hd-${assetId}.mp4`);
+          fullPath = fs.existsSync(/*turbopackIgnore: true*/ candidatePath)
+            ? candidatePath
+            : resolveVideoMediaFilePath(video.storagePath, video.sourceProjectSlug);
+        } else {
+          fullPath = resolveVideoMediaFilePath(video.storagePath, video.sourceProjectSlug);
         }
-        if (!rel) {
+        if (!fullPath) {
           res.writeHead(404).end();
           return;
         }
-
-        const fullPath = resolveSafeMediaPath(rel);
         let stat: fs.Stats;
         try {
           stat = fs.statSync(/*turbopackIgnore: true*/ fullPath);

@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { parseHubzMetadataMarkdown } from "./parser";
-import { hasHubzKitChanged, hasHubzVideoChanged } from "./scanner";
+import {
+  buildZeroCopyStoragePath,
+  discoverHubzProjectDirs,
+  findHubzProjectDirBySlug,
+  hasHubzKitChanged,
+  hasHubzVideoChanged,
+  isZeroCopyHubzStoragePath,
+  resolveVideoMediaFilePath,
+} from "./scanner";
 
 const SAMPLE_METADATA = `# Publishing Kit: Wanita Pemerah Susu dan Anak Gadisnya (Engine B6)
 
@@ -276,4 +287,86 @@ Kisah Nabi Musa AS membelah Laut Merah saat terjepit pasukan Firaun.
   assert.doesNotMatch(kit.tiktokCaption, /Publish config/);
   assert.deepEqual(kit.tiktokHashtags, ["#kisahnabimusa", "#lautmerah", "#kisahnabi"]);
   assert.match(kit.pinnedComment, /Tuhanku bersamaku/);
+});
+
+test("parseHubzMetadataMarkdown reads 3 title variants from one text block", () => {
+  const md = `# Publishing Kit: Ep 18 - Nabi Idris AS
+
+## 3. Judul & Caption Siap Tempel
+
+### YouTube Shorts (3 Opsi Judul Curiosity-Gap)
+\`\`\`text
+2 Gelar Langka, Kenapa Nabi Idris Diangkat?
+1 Pelita Sunyi, Kenapa Nabi Idris ke Langit 4?
+Kenapa 1 Jarum dan Zikir Mengangkat Nabi Idris?
+\`\`\`
+
+### YouTube Shorts (Deskripsi)
+\`\`\`text
+Deskripsi.
+\`\`\`
+`;
+  const kit = parseHubzMetadataMarkdown(md);
+  assert.equal(kit.titleVariants.length, 3);
+  assert.equal(kit.titleVariants[0], "2 Gelar Langka, Kenapa Nabi Idris Diangkat?");
+  assert.equal(kit.titleVariants[2], "Kenapa 1 Jarum dan Zikir Mengangkat Nabi Idris?");
+});
+
+test("discoverHubzProjectDirs and findHubzProjectDirBySlug support flat and nested season folders", () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hubz-seasons-test-"));
+  try {
+    const mkMp4 = (...segments: string[]) => {
+      const full = path.join(tmpRoot, ...segments);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, "fake-mp4");
+    };
+
+    // Flat project + nested season-1 / season-2 projects + non-video brand folder
+    mkMp4("flat-demo", "out", "flat-demo.mp4");
+    mkMp4("season-1", "ep01-nabi-yunus-b4", "out", "ep01-nabi-yunus-b4.mp4");
+    mkMp4("season-2", "s2-01-piramida-giza", "out", "s2-01-piramida-giza.mp4");
+    fs.mkdirSync(path.join(tmpRoot, "brand-hubzstory", "out"), { recursive: true });
+    fs.writeFileSync(path.join(tmpRoot, "brand-hubzstory", "out", "watermark.png"), "png");
+
+    const found = discoverHubzProjectDirs([tmpRoot]);
+    assert.deepEqual(
+      found.map((f) => ({ slug: f.slug, season: f.season })),
+      [
+        { slug: "flat-demo", season: null },
+        { slug: "ep01-nabi-yunus-b4", season: "season-1" },
+        { slug: "s2-01-piramida-giza", season: "season-2" },
+      ]
+    );
+
+    assert.equal(
+      findHubzProjectDirBySlug([tmpRoot], "ep01-nabi-yunus-b4", { requireMp4: true }),
+      path.join(tmpRoot, "season-1", "ep01-nabi-yunus-b4")
+    );
+    assert.equal(
+      findHubzProjectDirBySlug([tmpRoot], "s2-01-piramida-giza", { requireMp4: true }),
+      path.join(tmpRoot, "season-2", "s2-01-piramida-giza")
+    );
+    assert.equal(
+      findHubzProjectDirBySlug([tmpRoot], "flat-demo", { requireMp4: true }),
+      path.join(tmpRoot, "flat-demo")
+    );
+    assert.equal(findHubzProjectDirBySlug([tmpRoot], "brand-hubzstory", { requireMp4: true }), null);
+    assert.equal(findHubzProjectDirBySlug([tmpRoot], "../escape"), null);
+
+    // Zero-copy storagePath resolution (flat, nested seasons, traversal rejection, missing fallback)
+    const zeroCopyPath = buildZeroCopyStoragePath("s2-01-piramida-giza");
+    assert.equal(isZeroCopyHubzStoragePath(zeroCopyPath), true);
+    assert.equal(isZeroCopyHubzStoragePath("videos/abc.mp4"), false);
+    assert.equal(
+      resolveVideoMediaFilePath(zeroCopyPath, "s2-01-piramida-giza", [tmpRoot]),
+      path.join(tmpRoot, "season-2", "s2-01-piramida-giza", "out", "s2-01-piramida-giza.mp4")
+    );
+    assert.equal(resolveVideoMediaFilePath("hubz/../escape", null, [tmpRoot]), null);
+    assert.equal(
+      resolveVideoMediaFilePath("videos/missing-legacy.mp4", "ep01-nabi-yunus-b4", [tmpRoot]),
+      path.join(tmpRoot, "season-1", "ep01-nabi-yunus-b4", "out", "ep01-nabi-yunus-b4.mp4")
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

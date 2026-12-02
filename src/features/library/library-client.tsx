@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Film,
   FolderSync,
+  HardDrive,
   Play,
   RefreshCw,
   Search,
@@ -54,6 +55,7 @@ import { buildPaginationItems } from "@/server/analytics/metrics";
 export type LibraryVideoItem = {
   id: string;
   sourceProjectSlug: string | null;
+  season?: string | null;
   originalName: string;
   storagePath: string;
   thumbnail9x16Path: string | null;
@@ -124,9 +126,11 @@ export function LibraryClient({
   const [importedPanelOpen, setImportedPanelOpen] = useState(false);
   const [importedSearch, setImportedSearch] = useState("");
   const [reelFilter, setReelFilter] = useState<ReelFilter>("ALL");
+  const [seasonFilter, setSeasonFilter] = useState<string>("ALL");
   const [reelSearch, setReelSearch] = useState("");
   const [reelPageSize, setReelPageSize] = useState<number>(12);
   const [reelPage, setReelPage] = useState<number>(1);
+  const [reclaiming, setReclaiming] = useState(false);
 
   async function refreshAll() {
     const [vRes, sRes] = await Promise.all([
@@ -191,6 +195,37 @@ export function LibraryClient({
       await refreshAll();
     } finally {
       setRefreshingSlug(null);
+    }
+  }
+
+  async function handleReclaimDuplicates() {
+    setReclaiming(true);
+    try {
+      const res = await fetch("/api/hubz-import", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reclaim-duplicates" }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        converted?: number;
+        bytesFreed?: number;
+        skipped?: number;
+        error?: string;
+      };
+      if (!res.ok) {
+        toast.error(data.error ?? "Failed to reclaim duplicate MP4 files.");
+        return;
+      }
+      if ((data.converted ?? 0) > 0) {
+        toast.success(
+          `Switched ${data.converted} project${data.converted === 1 ? "" : "s"} to zero-copy (freed ${formatBytes(data.bytesFreed ?? 0)}).`
+        );
+      } else {
+        toast.info("No duplicate MP4 copies found to reclaim.");
+      }
+      await refreshAll();
+    } finally {
+      setReclaiming(false);
     }
   }
 
@@ -292,20 +327,51 @@ export function LibraryClient({
     );
   }, [importedProjects, importedSearch]);
 
+  const legacyDuplicateStats = useMemo(() => {
+    let count = 0;
+    let bytes = 0;
+    for (const v of videos) {
+      if (v.sourceProjectSlug && v.storagePath.startsWith("videos/")) {
+        count += 1;
+        bytes += v.sizeBytes;
+      }
+    }
+    return { count, bytes };
+  }, [videos]);
+
+  const availableSeasons = useMemo(() => {
+    const set = new Set<string>();
+    for (const v of videos) {
+      if (v.season) set.add(v.season);
+    }
+    for (const p of scan.projects) {
+      if (p.season) set.add(p.season);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [videos, scan.projects]);
+
+  const seasonFilterLabels = useMemo(() => {
+    const labels: Record<string, string> = { ALL: "All seasons" };
+    for (const s of availableSeasons) labels[s] = s;
+    return labels;
+  }, [availableSeasons]);
+
   const filteredVideos = useMemo(() => {
     const q = reelSearch.trim().toLowerCase();
     return videos.filter((v) => {
       if (reelFilter === "UNSCHEDULED" && v.jobCount > 0) return false;
       if (reelFilter === "SCHEDULED" && v.jobCount === 0) return false;
+      if (seasonFilter !== "ALL" && v.season !== seasonFilter) return false;
       if (!q) return true;
       return (
         (v.sourceProjectSlug ?? "").toLowerCase().includes(q) ||
+        (v.season ?? "").toLowerCase().includes(q) ||
         v.originalName.toLowerCase().includes(q) ||
         (v.kit?.titleVariants[0] ?? "").toLowerCase().includes(q) ||
         (v.kit?.projectTitle ?? "").toLowerCase().includes(q)
       );
     });
-  }, [videos, reelFilter, reelSearch]);
+  }, [videos, reelFilter, seasonFilter, reelSearch]);
 
   const totalReelPages = Math.max(1, Math.ceil(filteredVideos.length / reelPageSize));
   const safeReelPage = Math.min(reelPage, totalReelPages);
@@ -475,6 +541,24 @@ export function LibraryClient({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {legacyDuplicateStats.count > 0 && (
+              <Button
+                type="button"
+                variant="neutral"
+                size="sm"
+                onClick={handleReclaimDuplicates}
+                disabled={reclaiming || refreshingSlug !== null}
+                title="Switch legacy imported MP4 copies in media/videos/ to zero-copy references and free disk space"
+                className="cursor-pointer font-bold"
+              >
+                <HardDrive className="size-3.5" aria-hidden="true" />
+                <span>
+                  {reclaiming
+                    ? "Freeing disk…"
+                    : `Free duplicate MP4s (${formatBytes(legacyDuplicateStats.bytes)})`}
+                </span>
+              </Button>
+            )}
             {scan.projects.some((p) => p.alreadyImported) && (
               <Button
                 type="button"
@@ -633,6 +717,33 @@ export function LibraryClient({
                 })}
               </div>
 
+              {availableSeasons.length > 0 && (
+                <Select
+                  items={seasonFilterLabels}
+                  value={seasonFilter}
+                  onValueChange={(val) => {
+                    if (!val) return;
+                    setSeasonFilter(val);
+                    setReelPage(1);
+                  }}
+                >
+                  <SelectTrigger
+                    aria-label="Filter by season"
+                    className="h-9 w-[136px] bg-secondary-background text-foreground text-xs font-bold"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="ALL">All seasons</SelectItem>
+                    {availableSeasons.map((s) => (
+                      <SelectItem key={s} value={s}>
+                        {s}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+
               <div className="relative w-52 max-w-full">
                 <Search
                   className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
@@ -778,9 +889,16 @@ export function LibraryClient({
                             video.originalName}
                         </h3>
                         {video.sourceProjectSlug && (
-                          <p className="font-mono text-xs text-muted-foreground truncate">
-                            {video.sourceProjectSlug}
-                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {video.season && (
+                              <span className="pill-neutral shrink-0 rounded-base px-1.5 py-0.5 font-mono text-[10px] font-bold">
+                                {video.season}
+                              </span>
+                            )}
+                            <p className="font-mono text-xs text-muted-foreground truncate">
+                              {video.sourceProjectSlug}
+                            </p>
+                          </div>
                         )}
                       </div>
 
