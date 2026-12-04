@@ -75,6 +75,52 @@ function readCommentBadge(platformOptionsJson: string): {
   return null;
 }
 
+function readFbStoryBadge(
+  platformOptionsJson: string,
+  jobStatus: string
+): {
+  label: string;
+  cls: string;
+  muted?: boolean;
+  title?: string;
+} | null {
+  try {
+    const parsed = JSON.parse(platformOptionsJson || "{}") as {
+      autoPostFbStory?: boolean;
+      fbStoryStatus?: string;
+      fbStoryError?: string;
+    };
+    if (parsed.fbStoryStatus === "POSTED") {
+      return { label: "FB Story", cls: "pill-success", title: "30s teaser posted to Facebook Story" };
+    }
+    if (parsed.fbStoryStatus === "SKIPPED") {
+      return {
+        label: "Story skipped",
+        cls: "",
+        muted: true,
+        title: parsed.fbStoryError || "Facebook Story skipped",
+      };
+    }
+    if (parsed.fbStoryStatus === "FAILED") {
+      return {
+        label: "Story failed",
+        cls: "pill-error",
+        title: parsed.fbStoryError,
+      };
+    }
+    if (parsed.autoPostFbStory === true && jobStatus === "PUBLISHED") {
+      return {
+        label: "Story (+5m)",
+        cls: "pill-info",
+        title: "Scheduled to post 30s teaser to Facebook Story 5 minutes after live",
+      };
+    }
+  } catch {
+    // ignore malformed options
+  }
+  return null;
+}
+
 export default async function HistoryPage() {
   const jobs = await prisma.publishJob.findMany({
     where: {
@@ -217,6 +263,32 @@ export default async function HistoryPage() {
                               </span>
                             );
                           })()}
+                          {job.platform === "FACEBOOK" &&
+                            (() => {
+                              const storyBadge = readFbStoryBadge(
+                                job.platformOptionsJson,
+                                job.status
+                              );
+                              if (!storyBadge) return null;
+                              if (storyBadge.muted) {
+                                return (
+                                  <span
+                                    title={storyBadge.title}
+                                    className="text-[11px] font-medium text-muted-foreground whitespace-nowrap"
+                                  >
+                                    {storyBadge.label}
+                                  </span>
+                                );
+                              }
+                              return (
+                                <span
+                                  title={storyBadge.title}
+                                  className={`${storyBadge.cls} rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap`}
+                                >
+                                  {storyBadge.label}
+                                </span>
+                              );
+                            })()}
                         </div>
                       </TableCell>
                       <TableCell className="tabular-num py-3 text-xs font-bold text-foreground">

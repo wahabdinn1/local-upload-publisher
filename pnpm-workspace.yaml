@@ -1,6 +1,7 @@
 allowBuilds:
   '@prisma/engines': true
-  better-sqlite3: true
+  'better-sqlite3@12.11.1': true
+  'better-sqlite3@13.2.0': false
   cloudflared: true
   esbuild: true
   prisma: true

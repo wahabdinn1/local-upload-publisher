@@ -12,6 +12,7 @@ import {
   hasHubzVideoChanged,
   isZeroCopyHubzStoragePath,
   resolveVideoMediaFilePath,
+  selectPrimaryMediaFile,
 } from "./scanner";
 
 const SAMPLE_METADATA = `# Publishing Kit: Wanita Pemerah Susu dan Anak Gadisnya (Engine B6)
@@ -369,4 +370,61 @@ test("discoverHubzProjectDirs and findHubzProjectDirBySlug support flat and nest
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("selectPrimaryMediaFile ignores raw/mixed/loudnorm/test intermediates and picks newest final render", () => {
+  // s2-01 case: raw + mixed + slug-v6-final
+  assert.equal(
+    selectPrimaryMediaFile(
+      [
+        { name: "s2-01-mixed.mp4", mtimeMs: 1000 },
+        { name: "s2-01-piramida-giza-v6-final.mp4", mtimeMs: 2000 },
+        { name: "s2-01-raw.mp4", mtimeMs: 900 },
+      ],
+      "s2-01-piramida-giza",
+      ".mp4"
+    ),
+    "s2-01-piramida-giza-v6-final.mp4"
+  );
+
+  // ep09 case: newer test_*.mp4 clip must NOT override the real episode MP4
+  assert.equal(
+    selectPrimaryMediaFile(
+      [
+        { name: "ep09-nabi-yakub-b6plus.mp4", mtimeMs: 1000 },
+        { name: "test_walk_v3_vs_v4.mp4", mtimeMs: 5000 },
+        { name: "test_walk_v4_smooth_8f.mp4", mtimeMs: 6000 },
+      ],
+      "ep09-nabi-yakub-b6plus",
+      ".mp4"
+    ),
+    "ep09-nabi-yakub-b6plus.mp4"
+  );
+
+  // ep16 case: exact slug wins over loudnorm/raw intermediates with same timestamp
+  assert.equal(
+    selectPrimaryMediaFile(
+      [
+        { name: "ep16-nabi-harun-b6plus.loudnorm.mp4", mtimeMs: 2000 },
+        { name: "ep16-nabi-harun-b6plus.mp4", mtimeMs: 2000 },
+        { name: "ep16-nabi-harun-b6plus_raw.mp4", mtimeMs: 1900 },
+      ],
+      "ep16-nabi-harun-b6plus",
+      ".mp4"
+    ),
+    "ep16-nabi-harun-b6plus.mp4"
+  );
+
+  // Multiple final versions: newest mtime wins
+  assert.equal(
+    selectPrimaryMediaFile(
+      [
+        { name: "s2-03-demo-v6-final.mp4", mtimeMs: 1000 },
+        { name: "s2-03-demo-v7-final.mp4", mtimeMs: 3000 },
+      ],
+      "s2-03-demo",
+      ".mp4"
+    ),
+    "s2-03-demo-v7-final.mp4"
+  );
 });

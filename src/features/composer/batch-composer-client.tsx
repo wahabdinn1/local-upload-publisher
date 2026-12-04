@@ -80,6 +80,7 @@ type VideoDraft = {
   pinnedComment: string;
   autoPostComment: boolean;
   facebookPostMode: "REELS" | "VIDEO";
+  autoPostFbStory: boolean;
   instagramShareToFeed: boolean;
   youtubeUploadCaptions: boolean;
   youtubeUploadThumbnail: boolean;
@@ -129,6 +130,7 @@ function buildInitialDraft(
     pinnedComment: video.kit?.pinnedComment || "",
     autoPostComment: Boolean(video.kit?.pinnedComment?.trim()),
     facebookPostMode: over90s ? "VIDEO" : "REELS",
+    autoPostFbStory: true,
     instagramShareToFeed: true,
     youtubeUploadCaptions: Boolean(video.subtitlePath),
     youtubeUploadThumbnail: Boolean(video.thumbnail16x9Path || video.thumbnail9x16Path),
@@ -419,7 +421,14 @@ export function BatchComposerClient({
                 autoPostComment: shouldAutoComment,
               }
             : platform === "FACEBOOK"
-              ? { postMode: d.facebookPostMode, autoPostComment: shouldAutoComment }
+              ? {
+                  postMode: d.facebookPostMode,
+                  autoPostComment: shouldAutoComment,
+                  autoPostFbStory: d.autoPostFbStory,
+                  ...(d.autoPostFbStory
+                    ? { fbStoryDelayMinutes: 5, fbStoryMaxDurationSec: 30 }
+                    : {}),
+                }
               : platform === "INSTAGRAM"
                 ? {
                     shareToFeed: d.instagramShareToFeed,
@@ -1317,6 +1326,25 @@ export function BatchComposerClient({
                           }
                         />
                       </div>
+
+                      <label className="flex cursor-pointer items-start gap-2.5 rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs">
+                        <Checkbox
+                          checked={d.autoPostFbStory}
+                          onCheckedChange={(checked) =>
+                            updateDraft(video.id, { autoPostFbStory: Boolean(checked) })
+                          }
+                          className="mt-0.5"
+                        />
+                        <span className="space-y-0.5">
+                          <strong className="block font-bold text-foreground">
+                            Auto-post 30s teaser to Facebook Story (+5m after live)
+                          </strong>
+                          <span className="block text-muted-foreground">
+                            Publishes a 30s video Story to your Facebook Page 5 minutes after this
+                            post goes live (auto-trimmed with fade-out for videos over 30s).
+                          </span>
+                        </span>
+                      </label>
                     </TabsContent>
 
                     <TabsContent value="instagram" className="space-y-4 pt-3">

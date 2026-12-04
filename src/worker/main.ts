@@ -9,6 +9,7 @@ import {
   postAutoCommentForJob,
   processPendingAutoComments,
 } from "../server/automation/comments";
+import { processPendingAutoFbStories } from "../server/automation/fb-story";
 import { getPlatformAdapter } from "../server/platforms";
 import { syncFacebookScheduledJobs } from "../server/platforms/facebook";
 import type { Platform, UploadProgressSnapshot } from "../server/platforms/types";
@@ -301,10 +302,12 @@ async function main() {
 
   const AUTO_IMPORT_INTERVAL_MS = 60 * 1000;
   const AUTO_COMMENT_INTERVAL_MS = 2 * 60 * 1000;
+  const AUTO_FB_STORY_INTERVAL_MS = 60 * 1000;
   const RECONCILE_INTERVAL_MS = 5 * 60 * 1000;
   const ANALYTICS_SYNC_INTERVAL_MS = 30 * 60 * 1000;
   let lastAutoImportAt = 0;
   let lastAutoCommentAt = 0;
+  let lastAutoFbStoryAt = 0;
   let lastReconcileAt = 0;
   let lastAnalyticsSyncAt = 0;
 
@@ -338,6 +341,12 @@ async function main() {
           lastAutoCommentAt = nowMs;
           await processPendingAutoComments().catch((err) => {
             console.error("[worker] Auto-comment sweep error:", err);
+          });
+        }
+        if (nowMs - lastAutoFbStoryAt >= AUTO_FB_STORY_INTERVAL_MS) {
+          lastAutoFbStoryAt = nowMs;
+          await processPendingAutoFbStories(nowMs).catch((err) => {
+            console.error("[worker] Auto-FB-Story sweep error:", err);
           });
         }
         if (nowMs - lastAnalyticsSyncAt >= ANALYTICS_SYNC_INTERVAL_MS) {

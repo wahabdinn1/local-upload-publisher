@@ -10,19 +10,41 @@ const children = [];
 let shuttingDown = false;
 
 function buildPnpmSpawnArgs(scriptName) {
+  const isWin = process.platform === "win32";
   const npmExecPath = process.env.npm_execpath;
-  if (npmExecPath && npmExecPath.endsWith(".cjs")) {
+  if (npmExecPath) {
+    const lower = npmExecPath.toLowerCase();
+    if (lower.endsWith(".cjs") || lower.endsWith(".mjs") || lower.endsWith(".js")) {
+      return {
+        command: process.execPath,
+        args: [npmExecPath, "run", scriptName],
+        shell: false,
+      };
+    }
+    if (isWin && (lower.endsWith(".cmd") || lower.endsWith(".bat"))) {
+      return {
+        command: process.env.ComSpec || "cmd.exe",
+        args: ["/d", "/c", npmExecPath, "run", scriptName],
+        shell: false,
+      };
+    }
     return {
-      command: process.execPath,
-      args: [npmExecPath, "run", scriptName],
+      command: npmExecPath,
+      args: ["run", scriptName],
       shell: false,
     };
   }
-  const isWin = process.platform === "win32";
+  if (isWin) {
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/c", "pnpm", "run", scriptName],
+      shell: false,
+    };
+  }
   return {
-    command: isWin ? "pnpm.cmd" : "pnpm",
+    command: "pnpm",
     args: ["run", scriptName],
-    shell: isWin,
+    shell: false,
   };
 }
 

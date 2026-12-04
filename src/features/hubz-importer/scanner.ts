@@ -41,30 +41,84 @@ export type ScannedHubzProject = {
   importedVideoId: string | null;
 };
 
-function findPrimaryMp4(outDir: string, slug: string): string | null {
-  if (!fs.existsSync(outDir)) return null;
-  const preferred = path.join(outDir, `${slug}.mp4`);
-  if (fs.existsSync(preferred) && fs.statSync(preferred).isFile()) {
-    return preferred;
+const INTERMEDIATE_MEDIA_PATTERN =
+  /(?:^|[-_.])(raw|mixed|loudnorm|tmp|temp|draft|preview|test)(?:[-_.]|$)/i;
+
+export function selectPrimaryMediaFile(
+  candidates: Array<{ name: string; mtimeMs: number }>,
+  slug: string,
+  ext: ".mp4" | ".srt"
+): string | null {
+  if (candidates.length === 0) return null;
+  const slugLower = slug.toLowerCase();
+  const exactName = `${slugLower}${ext}`;
+
+  const nonIntermediate = candidates.filter(
+    (c) => !INTERMEDIATE_MEDIA_PATTERN.test(c.name.slice(0, -ext.length))
+  );
+  const pool = nonIntermediate.length > 0 ? nonIntermediate : candidates;
+
+  const rank = (name: string): number => {
+    const lower = name.toLowerCase();
+    const stem = lower.slice(0, -ext.length);
+    const matchesSlug =
+      lower === exactName ||
+      stem.startsWith(`${slugLower}-`) ||
+      stem.startsWith(`${slugLower}_`) ||
+      stem.startsWith(`${slugLower}.`);
+    const isFinal = /(?:^|[-_.])final(?:[-_.]|$)/.test(stem);
+    if (matchesSlug && (isFinal || lower === exactName)) return 3;
+    if (matchesSlug) return 2;
+    if (isFinal) return 1;
+    return 0;
+  };
+
+  const sorted = [...pool].sort((a, b) => {
+    const rankDiff = rank(b.name) - rank(a.name);
+    if (rankDiff !== 0) return rankDiff;
+    const mtimeDiff = b.mtimeMs - a.mtimeMs;
+    if (mtimeDiff !== 0) return mtimeDiff;
+    return b.name.localeCompare(a.name);
+  });
+
+  return sorted[0]?.name ?? null;
+}
+
+function findPrimaryMediaInDir(outDir: string, slug: string, ext: ".mp4" | ".srt"): string | null {
+  if (!fs.existsSync(/*turbopackIgnore: true*/ outDir)) return null;
+  let names: string[];
+  try {
+    names = fs
+      .readdirSync(/*turbopackIgnore: true*/ outDir)
+      .filter((f) => f.toLowerCase().endsWith(ext));
+  } catch {
+    return null;
   }
-  const files = fs
-    .readdirSync(outDir)
-    .filter((f) => f.toLowerCase().endsWith(".mp4"))
-    .sort();
-  return files.length > 0 ? path.join(outDir, files[0]) : null;
+  if (names.length === 0) return null;
+
+  const candidates: Array<{ name: string; mtimeMs: number }> = [];
+  for (const name of names) {
+    const full = path.join(/*turbopackIgnore: true*/ outDir, name);
+    try {
+      const stat = fs.statSync(/*turbopackIgnore: true*/ full);
+      if (stat.isFile()) {
+        candidates.push({ name, mtimeMs: stat.mtimeMs });
+      }
+    } catch {
+      // skip unreadable entry
+    }
+  }
+
+  const chosen = selectPrimaryMediaFile(candidates, slug, ext);
+  return chosen ? path.join(/*turbopackIgnore: true*/ outDir, chosen) : null;
+}
+
+function findPrimaryMp4(outDir: string, slug: string): string | null {
+  return findPrimaryMediaInDir(outDir, slug, ".mp4");
 }
 
 function findPrimarySrt(outDir: string, slug: string): string | null {
-  if (!fs.existsSync(outDir)) return null;
-  const preferred = path.join(outDir, `${slug}.srt`);
-  if (fs.existsSync(preferred) && fs.statSync(preferred).isFile()) {
-    return preferred;
-  }
-  const files = fs
-    .readdirSync(outDir)
-    .filter((f) => f.toLowerCase().endsWith(".srt"))
-    .sort();
-  return files.length > 0 ? path.join(outDir, files[0]) : null;
+  return findPrimaryMediaInDir(outDir, slug, ".srt");
 }
 
 function getProjectKitFileMtimeMs(publishingDir: string): number | null {
@@ -621,6 +675,7 @@ export async function refreshImportedHubzMetadata(
     select: {
       id: true,
       sourceProjectSlug: true,
+      storedName: true,
       storagePath: true,
       sizeBytes: true,
       updatedAt: true,
@@ -695,6 +750,7 @@ export async function refreshImportedHubzMetadata(
           const unchangedByStat =
             skipUnchangedMtime &&
             existingFileExists &&
+            path.basename(mp4Src) === video.storedName &&
             stat.size === video.sizeBytes &&
             stat.mtimeMs <= video.updatedAt.getTime();
 
