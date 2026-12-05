@@ -22,6 +22,7 @@ import {
   probeResumableUploadOffset,
   publishYouTubeVideoNow,
   sanitizeYouTubeTags,
+  updateYouTubeVideoMetadata,
   uploadFileResumableChunks,
 } from "./youtube";
 
@@ -429,6 +430,58 @@ test("extractYouTubePlaylistId parses raw IDs and playlist URLs and addVideoToYo
         kind: "youtube#video",
         videoId: "vid_42",
       },
+    },
+  });
+});
+
+test("updateYouTubeVideoMetadata preserves existing categoryId/tags/language when omitted and appends attributionText", async () => {
+  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+  const mockFetch: typeof fetch = async (url, init) => {
+    const u = String(url);
+    const method = String(init?.method ?? "GET");
+    calls.push({ method, url: u, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+
+    if (method === "GET" && u.includes("part=snippet&id=yt_live_1")) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              snippet: {
+                categoryId: "28",
+                defaultLanguage: "id",
+                tags: ["studio-tag-1", "studio-tag-2"],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (method === "PUT" && u.includes("part=snippet")) {
+      return new Response(JSON.stringify({ id: "yt_live_1" }), { status: 200 });
+    }
+    return new Response("unexpected", { status: 500 });
+  };
+
+  await updateYouTubeVideoMetadata({
+    videoId: "yt_live_1",
+    accessToken: "yt-tok",
+    title: "Updated Long-Form Title",
+    description: "Updated description with references",
+    attributionText: "Music: Kevin MacLeod (CC BY 3.0)",
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].method, "PUT");
+  assert.deepEqual(calls[1].body, {
+    id: "yt_live_1",
+    snippet: {
+      title: "Updated Long-Form Title",
+      description: "Updated description with references\n\nMusic: Kevin MacLeod (CC BY 3.0)",
+      categoryId: "28",
+      defaultLanguage: "id",
+      tags: ["studio-tag-1", "studio-tag-2"],
     },
   });
 });

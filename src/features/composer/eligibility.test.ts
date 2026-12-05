@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyVariantToInstagramCaption,
+  canAnyVideoUsePlatform,
   countEligibleJobs,
   partitionVideosByEligibility,
+  prunePlatformsForSelection,
   resolvePlatformDraftCopy,
 } from "./eligibility";
 
@@ -135,4 +137,34 @@ test("applyVariantToInstagramCaption prepends once and replaces when switching v
   assert.equal(first, "Variant Satu\n\nIsi caption IG.");
   const switched = applyVariantToInstagramCaption(first, "Variant Dua", variants);
   assert.equal(switched, "Variant Dua\n\nIsi caption IG.");
+});
+
+test("prunePlatformsForSelection unchecks Instagram and TikTok for long-form-only batches", () => {
+  const all = ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"] as const;
+  const longOnly = [{ id: "lf-1", publishedPlatforms: [], durationMs: 360_000 }];
+
+  assert.deepEqual(prunePlatformsForSelection([...all], longOnly), ["YOUTUBE", "FACEBOOK"]);
+  assert.equal(canAnyVideoUsePlatform(longOnly, "INSTAGRAM"), false);
+  assert.equal(canAnyVideoUsePlatform(longOnly, "TIKTOK"), false);
+  assert.equal(canAnyVideoUsePlatform(longOnly, "YOUTUBE"), true);
+
+  const publishedShortPlusLong = [
+    { id: "sh-1", publishedPlatforms: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"], durationMs: 60_000 },
+    { id: "lf-1", publishedPlatforms: [], durationMs: 360_000 },
+  ];
+  assert.deepEqual(prunePlatformsForSelection([...all], publishedShortPlusLong), [
+    "YOUTUBE",
+    "FACEBOOK",
+  ]);
+
+  const mixedPending = [
+    { id: "sh-1", publishedPlatforms: ["YOUTUBE", "FACEBOOK"], durationMs: 60_000 },
+    { id: "lf-1", publishedPlatforms: [], durationMs: 360_000 },
+  ];
+  assert.deepEqual(prunePlatformsForSelection([...all], mixedPending), [
+    "YOUTUBE",
+    "FACEBOOK",
+    "INSTAGRAM",
+    "TIKTOK",
+  ]);
 });

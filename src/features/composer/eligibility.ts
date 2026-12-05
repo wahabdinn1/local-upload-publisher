@@ -25,14 +25,42 @@ export type IneligibleVideoEntry<T extends EligibilityVideo> = {
   deniedPlatforms: Platform[];
 };
 
+export function isShortFormOnlyPlatform(platform: Platform): boolean {
+  return platform === "INSTAGRAM" || platform === "TIKTOK";
+}
+
 export function isPlatformDeniedForVideo(
   video: Pick<EligibilityVideo, "durationMs">,
   platform: Platform
 ): boolean {
   return (
-    (platform === "INSTAGRAM" || platform === "TIKTOK") &&
+    isShortFormOnlyPlatform(platform) &&
     isLongFormDuration(video.durationMs)
   );
+}
+
+export function canAnyVideoUsePlatform(
+  videos: EligibilityVideo[],
+  platform: Platform
+): boolean {
+  return videos.some(
+    (video) =>
+      !video.publishedPlatforms.includes(platform) &&
+      !isPlatformDeniedForVideo(video, platform)
+  );
+}
+
+export function prunePlatformsForSelection(
+  selectedPlatforms: Platform[],
+  selectedVideos: EligibilityVideo[]
+): Platform[] {
+  if (selectedVideos.length === 0) return selectedPlatforms;
+  const hasAnyLongForm = selectedVideos.some((v) => isLongFormDuration(v.durationMs));
+  if (!hasAnyLongForm) return selectedPlatforms;
+  const pruned = selectedPlatforms.filter(
+    (p) => !isShortFormOnlyPlatform(p) || canAnyVideoUsePlatform(selectedVideos, p)
+  );
+  return pruned.length === selectedPlatforms.length ? selectedPlatforms : pruned;
 }
 
 export function partitionVideosByEligibility<T extends EligibilityVideo>(

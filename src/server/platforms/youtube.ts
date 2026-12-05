@@ -59,6 +59,19 @@ export function sanitizeYouTubeTags(rawTags: unknown): string[] {
   return clean;
 }
 
+export function mergeCaptionWithAttribution(
+  caption: string,
+  attributionText?: string | null,
+  maxChars = 5000
+): string {
+  let description = caption.trim();
+  const attr = attributionText?.trim();
+  if (attr && !description.toLowerCase().includes(attr.toLowerCase())) {
+    description = description ? `${description}\n\n${attr}` : attr;
+  }
+  return description.slice(0, maxChars);
+}
+
 export function buildYouTubeUploadMetadata(
   input: Pick<
     PublishInput,
@@ -68,13 +81,7 @@ export function buildYouTubeUploadMetadata(
 ): YouTubeUploadMetadata {
   const rawTitle = (input.title || "Short Video").trim();
   const title = rawTitle.slice(0, 100);
-
-  let description = input.caption.trim();
-  const attr = input.attributionText?.trim();
-  if (attr && !description.toLowerCase().includes(attr.toLowerCase())) {
-    description = `${description}\n\n${attr}`;
-  }
-  description = description.slice(0, 5000);
+  const description = mergeCaptionWithAttribution(input.caption, input.attributionText, 5000);
 
   const tags = sanitizeYouTubeTags(input.platformOptions.tags);
   const categoryId =
@@ -564,6 +571,106 @@ export async function publishYouTubeVideoNow(opts: {
   if (!res.ok) {
     throw await parseGoogleApiError(res, "YouTube publish-now update failed");
   }
+}
+
+export async function updateYouTubeVideoMetadata(opts: {
+  videoId: string;
+  accessToken: string;
+  title: string;
+  description: string;
+  attributionText?: string | null;
+  tags?: string[];
+  categoryId?: string;
+  defaultLanguage?: string;
+  thumbnailPath?: string | null;
+  fetchImpl?: typeof fetch;
+}): Promise<{ thumbnailNote: string | null }> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const cleanTitle = opts.title.trim().slice(0, 100);
+  if (!cleanTitle) {
+    throw new PlatformApiError({
+      message: "YouTube title cannot be empty.",
+      code: "YT_TITLE_REQUIRED",
+      retryable: false,
+    });
+  }
+  const cleanDescription = mergeCaptionWithAttribution(
+    opts.description,
+    opts.attributionText,
+    5000
+  );
+
+  let resolvedCategoryId = opts.categoryId?.trim() || "";
+  let resolvedLanguage = opts.defaultLanguage?.trim() || "";
+  let resolvedTags = opts.tags !== undefined ? sanitizeYouTubeTags(opts.tags) : undefined;
+
+  if (!resolvedCategoryId || resolvedTags === undefined || !resolvedLanguage) {
+    const infoRes = await fetchWithTimeout(
+      `${YT_VIDEOS_URL}?part=snippet&id=${encodeURIComponent(opts.videoId)}`,
+      { headers: { Authorization: `Bearer ${opts.accessToken}` } },
+      DEFAULT_API_TIMEOUT_MS,
+      fetchImpl
+    );
+    if (infoRes.ok) {
+      const info = (await infoRes.json().catch(() => ({}))) as {
+        items?: Array<{
+          snippet?: { categoryId?: string; defaultLanguage?: string; tags?: string[] };
+        }>;
+      };
+      const existing = info.items?.[0]?.snippet;
+      if (!resolvedCategoryId && existing?.categoryId?.trim()) {
+        resolvedCategoryId = existing.categoryId.trim();
+      }
+      if (!resolvedLanguage && existing?.defaultLanguage?.trim()) {
+        resolvedLanguage = existing.defaultLanguage.trim();
+      }
+      if (resolvedTags === undefined && Array.isArray(existing?.tags)) {
+        resolvedTags = sanitizeYouTubeTags(existing.tags);
+      }
+    }
+  }
+  if (!resolvedCategoryId) {
+    resolvedCategoryId = "27";
+  }
+
+  const res = await fetchWithTimeout(
+    `${YT_VIDEOS_URL}?part=snippet`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${opts.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+      },
+      body: JSON.stringify({
+        id: opts.videoId,
+        snippet: {
+          title: cleanTitle,
+          description: cleanDescription,
+          categoryId: resolvedCategoryId,
+          ...(resolvedTags && resolvedTags.length > 0 ? { tags: resolvedTags } : {}),
+          ...(resolvedLanguage ? { defaultLanguage: resolvedLanguage } : {}),
+        },
+      }),
+    },
+    DEFAULT_API_TIMEOUT_MS,
+    fetchImpl
+  );
+  if (!res.ok) {
+    throw await parseGoogleApiError(res, "YouTube metadata update failed");
+  }
+
+  let thumbnailNote: string | null = null;
+  if (opts.thumbnailPath) {
+    thumbnailNote = await uploadOptionalThumbnail(
+      opts.videoId,
+      opts.thumbnailPath,
+      opts.accessToken
+    ).catch(
+      (e: unknown) => `Thumbnail skipped: ${e instanceof Error ? e.message : "unknown error"}`
+    );
+  }
+
+  return { thumbnailNote };
 }
 
 export async function syncYouTubeScheduledJobs(): Promise<{

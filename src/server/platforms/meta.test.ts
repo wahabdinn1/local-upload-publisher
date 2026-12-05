@@ -8,6 +8,7 @@ import {
   buildFacebookPageVideoFinishParams,
   buildFacebookReelFinishParams,
   parseSavedPageVideoSession,
+  updateFacebookVideoMetadata,
 } from "./facebook";
 import {
   buildInstagramContainerParams,
@@ -414,4 +415,32 @@ test("parseSavedPageVideoSession restores valid Page Video chunk session and rej
 
   assert.equal(parseSavedPageVideoSession(raw, 9999), null);
   assert.equal(parseSavedPageVideoSession("not-json", 8192), null);
+});
+
+test("updateFacebookVideoMetadata posts title and description with attributionText to Graph API video node", async () => {
+  let capturedUrl = "";
+  let capturedMethod = "";
+  let capturedBody = "";
+
+  await updateFacebookVideoMetadata({
+    videoId: "fb_vid_777",
+    accessToken: "EAA_PAGE",
+    graphVersion: "v22.0",
+    title: "Updated FB Title",
+    description: "Updated FB Description",
+    attributionText: "Audio CC BY 3.0",
+    fetchImpl: async (url, init) => {
+      capturedUrl = String(url);
+      capturedMethod = String(init?.method ?? "");
+      capturedBody = String(init?.body ?? "");
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    },
+  });
+
+  const capturedParams = new URLSearchParams(capturedBody);
+  assert.equal(capturedMethod, "POST");
+  assert.equal(capturedUrl, "https://graph.facebook.com/v22.0/fb_vid_777");
+  assert.equal(capturedParams.get("title"), "Updated FB Title");
+  assert.equal(capturedParams.get("description"), "Updated FB Description\n\nAudio CC BY 3.0");
+  assert.equal(capturedParams.get("access_token"), "EAA_PAGE");
 });

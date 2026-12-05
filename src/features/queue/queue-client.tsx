@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { PlatformBadge } from "@/components/platform-badge";
 import { PublishStatusBadge } from "@/components/publish-status-badge";
+import { RemoteMetadataButton } from "@/features/history/remote-metadata-button";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -65,6 +66,8 @@ type QueueJob = {
   attemptCount: number;
   lastErrorMessage: string | null;
   publishedUrl: string | null;
+  remotePostId?: string | null;
+  platformOptionsJson?: string;
   video: {
     id: string;
     sourceProjectSlug: string | null;
@@ -881,6 +884,45 @@ export function QueueClient({
                         </Button>
                       </>
                     )}
+
+                    {job.status === "PLATFORM_SCHEDULED" &&
+                      (job.platform === "YOUTUBE" || job.platform === "FACEBOOK") &&
+                      job.remotePostId && (
+                        <RemoteMetadataButton
+                          jobId={job.id}
+                          platform={job.platform}
+                          initialTitle={job.title}
+                          initialCaption={job.caption}
+                          initialTags={(() => {
+                            if (job.platform !== "YOUTUBE" || !job.platformOptionsJson) return [];
+                            try {
+                              const parsed = JSON.parse(job.platformOptionsJson) as {
+                                tags?: unknown;
+                              };
+                              return Array.isArray(parsed.tags)
+                                ? parsed.tags.filter(
+                                    (t): t is string => typeof t === "string" && t.trim().length > 0
+                                  )
+                                : [];
+                            } catch {
+                              return [];
+                            }
+                          })()}
+                          hasLocalThumbnail={Boolean(
+                            job.video.thumbnail16x9Path || job.video.thumbnail9x16Path
+                          )}
+                          buttonLabel="Edit live"
+                          onUpdated={(next) => {
+                            setJobs((prev) =>
+                              prev.map((j) =>
+                                j.id === job.id
+                                  ? { ...j, title: next.title, caption: next.caption }
+                                  : j
+                              )
+                            );
+                          }}
+                        />
+                      )}
 
                     {job.status === "PLATFORM_SCHEDULED" && job.platform === "YOUTUBE" && (
                       <Button

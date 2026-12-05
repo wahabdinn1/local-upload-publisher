@@ -555,6 +555,51 @@ async function publishFacebookPageVideo(opts: {
   };
 }
 
+export async function updateFacebookVideoMetadata(opts: {
+  videoId: string;
+  accessToken: string;
+  graphVersion: string;
+  title?: string | null;
+  description: string;
+  attributionText?: string | null;
+  accountId?: string | null;
+  fetchImpl?: typeof fetch;
+}): Promise<void> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const endpoint = `https://graph.facebook.com/${opts.graphVersion}/${encodeURIComponent(opts.videoId)}`;
+  const body = new URLSearchParams();
+  body.set("access_token", opts.accessToken);
+  body.set(
+    "description",
+    combineCaptionWithAttribution(opts.description, opts.attributionText, 5000)
+  );
+  const cleanTitle = opts.title?.trim().slice(0, 255);
+  if (cleanTitle) {
+    body.set("title", cleanTitle);
+  }
+
+  const res = await fetchWithTimeout(
+    endpoint,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    },
+    undefined,
+    fetchImpl
+  );
+  const data = (await res.json().catch(() => ({}))) as MetaGraphErrorPayload & {
+    success?: boolean;
+  };
+  if (!res.ok || data.error) {
+    const classified = classifyMetaGraphError(res.status, data);
+    if (classified.isAuthExpired && opts.accountId) {
+      await markMetaAccountReauthRequired(opts.accountId);
+    }
+    throwMetaGraphError(res.status, data, "Facebook metadata update failed");
+  }
+}
+
 export async function syncFacebookScheduledJobs(): Promise<{
   checked: number;
   updatedToPublished: number;

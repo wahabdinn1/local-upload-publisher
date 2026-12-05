@@ -19,8 +19,11 @@ import {
 import { PlatformBadge } from "@/components/platform-badge";
 import {
   applyVariantToInstagramCaption,
+  canAnyVideoUsePlatform,
   countEligibleJobs,
+  isShortFormOnlyPlatform,
   partitionVideosByEligibility,
+  prunePlatformsForSelection,
   resolvePlatformDraftCopy,
 } from "./eligibility";
 import { Button } from "@/components/ui/button";
@@ -235,7 +238,14 @@ export function BatchComposerClient({
   });
   const [selectedPlatforms, setSelectedPlatforms] = useState<Platform[]>(() => {
     const connected = ALL_PLATFORMS.filter((p) => accounts.some((a) => a.platform === p));
-    return connected.length > 0 ? connected : ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"];
+    const base: Platform[] =
+      connected.length > 0 ? connected : ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"];
+    const initialVideos =
+      initialSelectedIds.length > 0
+        ? videos.filter((v) => initialSelectedIds.includes(v.id))
+        : videos;
+    const pruned = prunePlatformsForSelection(base, initialVideos);
+    return pruned.length > 0 ? pruned : ["YOUTUBE", "FACEBOOK"];
   });
   const [selectedAccountByPlatform, setSelectedAccountByPlatform] = useState<
     Record<string, string>
@@ -289,6 +299,27 @@ export function BatchComposerClient({
     [readyEntries, selectedVideoIds]
   );
 
+  const selectedVideos = useMemo(
+    () => orderedVideos.filter((v) => selectedVideoIds.includes(v.id)),
+    [orderedVideos, selectedVideoIds]
+  );
+
+  const hasLongFormSelected = useMemo(
+    () => selectedVideos.some((v) => isLongFormDuration(v.durationMs)),
+    [selectedVideos]
+  );
+
+  const selectablePlatforms = useMemo(
+    () =>
+      ALL_PLATFORMS.filter(
+        (p) =>
+          !isShortFormOnlyPlatform(p) ||
+          (canAnyVideoUsePlatform(orderedVideos, p) &&
+            (!hasLongFormSelected || canAnyVideoUsePlatform(selectedVideos, p)))
+      ),
+    [orderedVideos, hasLongFormSelected, selectedVideos]
+  );
+
   const availableSeasons = useMemo(() => {
     const set = new Set<string>();
     for (const { video } of readyEntries) {
@@ -312,14 +343,21 @@ export function BatchComposerClient({
     });
   }, [readyEntries, formatFilter, seasonFilter, videoSearch]);
 
+  function applyVideoSelection(nextIds: string[]) {
+    setSelectedVideoIds(nextIds);
+    const nextSet = new Set(nextIds);
+    const nextVideos = orderedVideos.filter((v) => nextSet.has(v.id));
+    setSelectedPlatforms((prev) => prunePlatformsForSelection(prev, nextVideos));
+  }
+
   function selectAllReady() {
     const ids = filteredReadyEntries.map((r) => r.video.id);
-    setSelectedVideoIds((prev) => Array.from(new Set([...prev, ...ids])));
+    applyVideoSelection(Array.from(new Set([...selectedVideoIds, ...ids])));
   }
 
   function clearAllReady() {
     const idSet = new Set(filteredReadyEntries.map((r) => r.video.id));
-    setSelectedVideoIds((prev) => prev.filter((id) => !idSet.has(id)));
+    applyVideoSelection(selectedVideoIds.filter((id) => !idSet.has(id)));
   }
 
   function selectOnlyPlatform(p: Platform) {
@@ -355,9 +393,10 @@ export function BatchComposerClient({
   }
 
   function toggleVideo(id: string) {
-    setSelectedVideoIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    );
+    const nextIds = selectedVideoIds.includes(id)
+      ? selectedVideoIds.filter((x) => x !== id)
+      : [...selectedVideoIds, id];
+    applyVideoSelection(nextIds);
   }
 
   function togglePlatform(p: Platform) {
@@ -888,8 +927,8 @@ export function BatchComposerClient({
                 <div className="flex items-center justify-end gap-1">
                   <button
                     type="button"
-                    onClick={() => setSelectedPlatforms([...ALL_PLATFORMS])}
-                    disabled={selectedPlatforms.length === ALL_PLATFORMS.length}
+                    onClick={() => setSelectedPlatforms([...selectablePlatforms])}
+                    disabled={selectablePlatforms.every((p) => selectedPlatforms.includes(p))}
                     className="inline-flex min-h-8 items-center cursor-pointer rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-40"
                   >
                     All
@@ -907,6 +946,12 @@ export function BatchComposerClient({
               {ALL_PLATFORMS.map((p) => {
                 const checked = selectedPlatforms.includes(p);
                 const isOnlyPlatform = checked && selectedPlatforms.length === 1;
+                const isShortOnly = isShortFormOnlyPlatform(p);
+                const hasShortCandidateInLibrary =
+                  !isShortOnly || canAnyVideoUsePlatform(orderedVideos, p);
+                const isSkippedForCurrentSelection =
+                  isShortOnly && hasLongFormSelected && !canAnyVideoUsePlatform(selectedVideos, p);
+                const isDisabled = !checked && !hasShortCandidateInLibrary;
                 const platformAccounts = accounts.filter((a) => a.platform === p);
                 const activeAccount =
                   platformAccounts.find((a) => a.id === selectedAccountByPlatform[p]) ??
@@ -917,16 +962,29 @@ export function BatchComposerClient({
 
                 return (
                   <div key={p} className="space-y-1">
-                    <div className="row-interactive rounded-base border-2 border-border bg-background px-2.5 py-2 space-y-1">
+                    <div
+                      className={
+                        isDisabled
+                          ? "rounded-base border-2 border-border bg-background px-2.5 py-2 space-y-1 opacity-60"
+                          : "row-interactive rounded-base border-2 border-border bg-background px-2.5 py-2 space-y-1"
+                      }
+                    >
                       <div className="flex items-center justify-between gap-2">
-                        <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                        <label
+                          className={
+                            isDisabled
+                              ? "flex min-w-0 flex-1 cursor-not-allowed items-center gap-2"
+                              : "flex min-w-0 flex-1 cursor-pointer items-center gap-2"
+                          }
+                        >
                           <Checkbox
                             checked={checked}
+                            disabled={isDisabled}
                             onCheckedChange={() => togglePlatform(p)}
                           />
                           <PlatformBadge platform={p} />
                         </label>
-                        {!isOnlyPlatform && (
+                        {!isOnlyPlatform && !isDisabled && (
                           <button
                             type="button"
                             onClick={() => selectOnlyPlatform(p)}
@@ -938,13 +996,17 @@ export function BatchComposerClient({
                         )}
                       </div>
                       <div className="truncate pl-6 text-xs font-medium text-muted-foreground">
-                        {activeAccount
-                          ? platformAccounts.length > 1
-                            ? `${platformAccounts.length} connected accounts`
-                            : activeAccount.displayName
-                          : p === "TIKTOK"
-                            ? "Assisted mode"
-                            : "Not connected"}
+                        {isDisabled
+                          ? "Short-form only (<= 3m)"
+                          : isSkippedForCurrentSelection
+                            ? "Short-form only (<= 3m) · skipped for long-form"
+                            : activeAccount
+                              ? platformAccounts.length > 1
+                                ? `${platformAccounts.length} connected accounts`
+                                : activeAccount.displayName
+                              : p === "TIKTOK"
+                                ? "Assisted mode"
+                                : "Not connected"}
                       </div>
                     </div>
                     {checked && platformAccounts.length > 1 && activeAccount && (

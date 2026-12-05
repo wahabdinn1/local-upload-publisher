@@ -81,6 +81,8 @@ export async function GET() {
       attemptCount: j.attemptCount,
       lastErrorMessage: j.lastErrorMessage,
       publishedUrl: j.publishedUrl,
+      remotePostId: j.remotePostId,
+      platformOptionsJson: j.platformOptionsJson,
       video: j.video,
     })),
   });
