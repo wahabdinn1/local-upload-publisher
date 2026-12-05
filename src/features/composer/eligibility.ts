@@ -1,15 +1,18 @@
 import type { ParsedHubzKit } from "@/features/hubz-importer/parser";
 import type { Platform } from "@/server/platforms/types";
+import { isLongFormDuration } from "@/server/publishing/validation";
 
 export type EligibilityVideo = {
   id: string;
   publishedPlatforms: string[];
+  durationMs?: number | null;
 };
 
 export type ReadyVideoEntry<T extends EligibilityVideo> = {
   video: T;
   pendingPlatforms: Platform[];
   skippedPlatforms: Platform[];
+  deniedPlatforms: Platform[];
 };
 
 export type CompletedVideoEntry<T extends EligibilityVideo> = {
@@ -17,12 +20,28 @@ export type CompletedVideoEntry<T extends EligibilityVideo> = {
   skippedPlatforms: Platform[];
 };
 
+export type IneligibleVideoEntry<T extends EligibilityVideo> = {
+  video: T;
+  deniedPlatforms: Platform[];
+};
+
+export function isPlatformDeniedForVideo(
+  video: Pick<EligibilityVideo, "durationMs">,
+  platform: Platform
+): boolean {
+  return (
+    (platform === "INSTAGRAM" || platform === "TIKTOK") &&
+    isLongFormDuration(video.durationMs)
+  );
+}
+
 export function partitionVideosByEligibility<T extends EligibilityVideo>(
   videos: T[],
   selectedPlatforms: Platform[]
 ): {
   ready: ReadyVideoEntry<T>[];
   completed: CompletedVideoEntry<T>[];
+  ineligible: IneligibleVideoEntry<T>[];
 } {
   if (selectedPlatforms.length === 0) {
     return {
@@ -30,27 +49,37 @@ export function partitionVideosByEligibility<T extends EligibilityVideo>(
         video,
         pendingPlatforms: [],
         skippedPlatforms: [],
+        deniedPlatforms: [],
       })),
       completed: [],
+      ineligible: [],
     };
   }
 
   const ready: ReadyVideoEntry<T>[] = [];
   const completed: CompletedVideoEntry<T>[] = [];
+  const ineligible: IneligibleVideoEntry<T>[] = [];
 
   for (const video of videos) {
     const publishedSet = new Set(video.publishedPlatforms);
-    const pendingPlatforms = selectedPlatforms.filter((p) => !publishedSet.has(p));
     const skippedPlatforms = selectedPlatforms.filter((p) => publishedSet.has(p));
+    const deniedPlatforms = selectedPlatforms.filter(
+      (p) => !publishedSet.has(p) && isPlatformDeniedForVideo(video, p)
+    );
+    const pendingPlatforms = selectedPlatforms.filter(
+      (p) => !publishedSet.has(p) && !isPlatformDeniedForVideo(video, p)
+    );
 
     if (pendingPlatforms.length > 0) {
-      ready.push({ video, pendingPlatforms, skippedPlatforms });
-    } else {
+      ready.push({ video, pendingPlatforms, skippedPlatforms, deniedPlatforms });
+    } else if (skippedPlatforms.length > 0) {
       completed.push({ video, skippedPlatforms });
+    } else {
+      ineligible.push({ video, deniedPlatforms });
     }
   }
 
-  return { ready, completed };
+  return { ready, completed, ineligible };
 }
 
 export function countEligibleJobs<T extends EligibilityVideo>(

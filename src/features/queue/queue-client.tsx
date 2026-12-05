@@ -11,6 +11,7 @@ import {
   Copy,
   ExternalLink,
   Gauge,
+  Pencil,
   RefreshCw,
   RotateCcw,
   Send,
@@ -41,6 +42,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress, ProgressLabel, ProgressValue } from "@/components/ui/progress";
+import { Textarea } from "@/components/ui/textarea";
 import {
   formatBytes,
   formatJakartaDateTime,
@@ -69,6 +71,8 @@ type QueueJob = {
     originalName: string;
     storagePath: string;
     thumbnail9x16Path: string | null;
+    thumbnail16x9Path?: string | null;
+    durationMs?: number | null;
     sizeBytes: number;
   };
 };
@@ -204,6 +208,12 @@ export function QueueClient({
   const [rescheduleTarget, setRescheduleTarget] = useState<QueueJob | null>(null);
   const [rescheduleWib, setRescheduleWib] = useState("");
   const [savingReschedule, setSavingReschedule] = useState(false);
+  const [editTarget, setEditTarget] = useState<QueueJob | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editCaption, setEditCaption] = useState("");
+  const [editPinnedComment, setEditPinnedComment] = useState("");
+  const [editScheduledWib, setEditScheduledWib] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
   const [publishingNowId, setPublishingNowId] = useState<string | null>(null);
   const [publishedUrl, setPublishedUrl] = useState("");
   const [syncingStatus, setSyncingStatus] = useState(false);
@@ -240,6 +250,73 @@ export function QueueClient({
       router.refresh();
     } finally {
       setRetryingAll(false);
+    }
+  }
+
+  function openEditDialog(job: QueueJob) {
+    setEditTarget(job);
+    setEditTitle(job.title ?? "");
+    setEditCaption(job.caption);
+    setEditPinnedComment(job.pinnedComment ?? "");
+    setEditScheduledWib(utcToJakartaLocalInput(new Date(job.scheduledAtUtc)));
+  }
+
+  async function handleSaveEdit() {
+    if (!editTarget) return;
+    const cleanCaption = editCaption.trim();
+    if (!cleanCaption) {
+      toast.error("Caption cannot be empty.");
+      return;
+    }
+    let scheduledIso: string | undefined;
+    if (editScheduledWib) {
+      try {
+        scheduledIso = jakartaLocalInputToUtc(editScheduledWib).toISOString();
+      } catch {
+        toast.error("Invalid schedule time.");
+        return;
+      }
+    }
+
+    setSavingEdit(true);
+    try {
+      const supportsTitle = editTarget.platform === "YOUTUBE" || editTarget.platform === "FACEBOOK";
+      const nextTitle = supportsTitle ? editTitle.trim() || null : editTarget.title;
+      const nextPinned = editPinnedComment.trim() || null;
+
+      const res = await fetch(`/api/jobs/${editTarget.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(supportsTitle ? { title: nextTitle } : {}),
+          caption: cleanCaption,
+          pinnedComment: nextPinned,
+          ...(scheduledIso ? { scheduledAtUtc: scheduledIso } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        toast.error(data.error ?? "Failed to update job.");
+        return;
+      }
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === editTarget.id
+            ? {
+                ...j,
+                title: nextTitle,
+                caption: cleanCaption,
+                pinnedComment: nextPinned,
+                ...(scheduledIso ? { scheduledAtUtc: scheduledIso } : {}),
+              }
+            : j
+        )
+      );
+      toast.success("Job details updated.");
+      setEditTarget(null);
+      router.refresh();
+    } finally {
+      setSavingEdit(false);
     }
   }
 
@@ -672,11 +749,11 @@ export function QueueClient({
               <div key={job.id} className="row-interactive p-5 space-y-3.5">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                    {job.video.thumbnail9x16Path && (
+                    {(job.video.thumbnail9x16Path || job.video.thumbnail16x9Path) && (
                       <div className="media-frame h-16 w-10 shrink-0 rounded-base border-2 border-border">
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
-                          src={`/api/media/stream/${job.video.thumbnail9x16Path}`}
+                          src={`/api/media/stream/${job.video.thumbnail9x16Path || job.video.thumbnail16x9Path}`}
                           alt=""
                           loading={idx === 0 ? "eager" : "lazy"}
                           fetchPriority={idx === 0 ? "high" : undefined}
@@ -686,7 +763,7 @@ export function QueueClient({
                     )}
                     <div className="min-w-0 space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <PlatformBadge platform={job.platform} />
+                        <PlatformBadge platform={job.platform} durationMs={job.video.durationMs} />
                         <PublishStatusBadge status={job.status} />
                         <span className="tabular-num font-mono text-xs font-bold text-foreground">
                           {formatJakartaDateTime(job.scheduledAtUtc)}
@@ -838,6 +915,23 @@ export function QueueClient({
                       </Button>
                     )}
 
+                    {(job.status === "SCHEDULED" ||
+                      job.status === "READY" ||
+                      job.status === "FAILED" ||
+                      job.status === "RETRY_WAIT" ||
+                      job.status === "ACTION_REQUIRED") && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="neutral"
+                        onClick={() => openEditDialog(job)}
+                        className="cursor-pointer font-bold"
+                      >
+                        <Pencil className="size-3.5" aria-hidden="true" />
+                        <span>Edit</span>
+                      </Button>
+                    )}
+
                     {(job.status === "FAILED" || job.status === "RETRY_WAIT") && (
                       <Button
                         size="xs"
@@ -969,6 +1063,86 @@ export function QueueClient({
               className="cursor-pointer font-bold"
             >
               {savingReschedule ? "Saving…" : "Save schedule"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(editTarget)} onOpenChange={(o) => !o && setEditTarget(null)}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Edit queued job</DialogTitle>
+            <DialogDescription>
+              Update metadata for{" "}
+              <strong>
+                {editTarget?.video.sourceProjectSlug || editTarget?.video.originalName}
+              </strong>{" "}
+              ({editTarget?.platform}).
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            {(editTarget?.platform === "YOUTUBE" || editTarget?.platform === "FACEBOOK") && (
+              <div className="space-y-1.5">
+                <Label htmlFor="edit-job-title" className="text-xs font-bold">
+                  Title
+                </Label>
+                <Input
+                  id="edit-job-title"
+                  value={editTitle}
+                  onChange={(e) => setEditTitle(e.target.value)}
+                />
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-job-caption" className="text-xs font-bold">
+                Caption / Description
+              </Label>
+              <Textarea
+                id="edit-job-caption"
+                rows={4}
+                value={editCaption}
+                onChange={(e) => setEditCaption(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-job-pinned" className="text-xs font-bold">
+                First / Pinned comment (optional)
+              </Label>
+              <Textarea
+                id="edit-job-pinned"
+                rows={2}
+                value={editPinnedComment}
+                onChange={(e) => setEditPinnedComment(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="edit-job-schedule" className="text-xs font-bold">
+                Scheduled time (Asia/Jakarta)
+              </Label>
+              <Input
+                id="edit-job-schedule"
+                type="datetime-local"
+                value={editScheduledWib}
+                onChange={(e) => setEditScheduledWib(e.target.value)}
+              />
+            </div>
+          </div>
+          <DialogFooter className="gap-2">
+            <Button
+              type="button"
+              variant="neutral"
+              onClick={() => setEditTarget(null)}
+              className="cursor-pointer"
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={savingEdit || !editCaption.trim()}
+              onClick={handleSaveEdit}
+              className="cursor-pointer font-bold"
+            >
+              {savingEdit ? "Saving…" : "Save changes"}
             </Button>
           </DialogFooter>
         </DialogContent>

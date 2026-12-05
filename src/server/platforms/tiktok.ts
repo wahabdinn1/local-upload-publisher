@@ -165,6 +165,15 @@ export const tiktokAdapter: PlatformAdapter = {
   },
 
   async publishOrSchedule(input: PublishInput): Promise<PublishResult> {
+    const validationErrors = this.validate(input).filter((i) => i.level === "error");
+    if (validationErrors.length > 0) {
+      throw new PlatformApiError({
+        message: validationErrors.map((i) => i.message).join(" "),
+        code: "VALIDATION_ERROR",
+        retryable: false,
+      });
+    }
+
     const accountId = await resolveTikTokAccountId(input.accountId);
     if (!accountId) {
       return {

@@ -1,4 +1,5 @@
 import { cn } from "@/lib/utils";
+import { isLongFormDuration } from "@/server/publishing/validation";
 
 function PlatformGlyph({ platform }: { platform: string }) {
   switch (platform) {
@@ -34,7 +35,7 @@ function PlatformGlyph({ platform }: { platform: string }) {
 }
 
 const PLATFORM_META: Record<string, { label: string; brandClass: string }> = {
-  YOUTUBE: { label: "YouTube Shorts", brandClass: "brand-yt" },
+  YOUTUBE: { label: "YouTube", brandClass: "brand-yt" },
   FACEBOOK: { label: "Facebook", brandClass: "brand-fb" },
   INSTAGRAM: { label: "Instagram Reels", brandClass: "brand-ig" },
   TIKTOK: { label: "TikTok", brandClass: "brand-tt" },
@@ -42,25 +43,33 @@ const PLATFORM_META: Record<string, { label: string; brandClass: string }> = {
 
 export function PlatformBadge({
   platform,
+  durationMs,
   className,
 }: {
   platform: string;
+  durationMs?: number | null;
   className?: string;
 }) {
-  const meta = PLATFORM_META[platform] ?? {
+  const base = PLATFORM_META[platform] ?? {
     label: platform,
     brandClass: "pill-neutral",
   };
+  const label =
+    platform === "YOUTUBE" && durationMs != null
+      ? isLongFormDuration(durationMs)
+        ? "YouTube Video"
+        : "YouTube Shorts"
+      : base.label;
   return (
     <span
       className={cn(
         "inline-flex items-center gap-1.5 rounded-base px-2.5 py-0.5 text-xs font-bold whitespace-nowrap",
-        meta.brandClass,
+        base.brandClass,
         className
       )}
     >
       <PlatformGlyph platform={platform} />
-      <span>{meta.label}</span>
+      <span>{label}</span>
     </span>
   );
 }

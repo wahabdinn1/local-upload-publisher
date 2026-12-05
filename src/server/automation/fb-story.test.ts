@@ -69,6 +69,16 @@ test("buildFacebookStoryFfmpegArgs trims to 30s with yuv420p, +faststart, and au
   assert.ok(args.includes("+faststart"));
   const afIdx = args.indexOf("-af");
   assert.equal(args[afIdx + 1], "afade=t=out:st=28.5:d=1.5");
+
+  const landscapeArgs = buildFacebookStoryFfmpegArgs("wide.mp4", "out.mp4", 30, {
+    isLandscape: true,
+    startOffsetSec: 15,
+  });
+  const ssIdx = landscapeArgs.indexOf("-ss");
+  assert.equal(landscapeArgs[ssIdx + 1], "15");
+  const fcIdx = landscapeArgs.indexOf("-filter_complex");
+  assert.ok(fcIdx > -1 && landscapeArgs[fcIdx + 1].includes("boxblur"));
+  assert.ok(landscapeArgs.includes("[v]"));
 });
 
 test("publishFacebookVideoStory runs start -> rupload -> finish sequence", async () => {

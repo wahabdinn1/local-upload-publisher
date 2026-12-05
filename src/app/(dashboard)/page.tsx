@@ -69,6 +69,7 @@ export default async function OverviewPage() {
             sourceProjectSlug: true,
             importedKitJson: true,
             thumbnail9x16Path: true,
+            thumbnail16x9Path: true,
             durationMs: true,
           },
         },
@@ -85,6 +86,7 @@ export default async function OverviewPage() {
             sourceProjectSlug: true,
             importedKitJson: true,
             thumbnail9x16Path: true,
+            thumbnail16x9Path: true,
             durationMs: true,
           },
         },
@@ -371,10 +373,10 @@ export default async function OverviewPage() {
                         <TableCell className="px-3 py-2.5">
                           <div className="flex items-center gap-2.5 min-w-0">
                             <div className="media-frame h-10 w-6 shrink-0 rounded-base border-2 border-border">
-                              {job.video.thumbnail9x16Path ? (
+                              {job.video.thumbnail9x16Path || job.video.thumbnail16x9Path ? (
                                 // eslint-disable-next-line @next/next/no-img-element
                                 <img
-                                  src={`/api/media/stream/${job.video.thumbnail9x16Path}`}
+                                  src={`/api/media/stream/${job.video.thumbnail9x16Path || job.video.thumbnail16x9Path}`}
                                   alt=""
                                   loading="lazy"
                                   className="h-full w-full object-cover"
@@ -399,7 +401,7 @@ export default async function OverviewPage() {
                           </div>
                         </TableCell>
                         <TableCell className="px-2.5 py-2.5">
-                          <PlatformBadge platform={job.platform} />
+                          <PlatformBadge platform={job.platform} durationMs={job.video.durationMs} />
                         </TableCell>
                         <TableCell className="tabular-num px-2.5 py-2.5 text-xs font-bold text-foreground whitespace-nowrap">
                           {formatJakartaDateTime(

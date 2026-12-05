@@ -7,7 +7,7 @@ import { DEFAULT_API_TIMEOUT_MS, fetchWithTimeout, UPLOAD_CHUNK_TIMEOUT_MS } fro
 import { getValidGoogleAccessToken, YOUTUBE_CAPTION_SCOPE } from "@/lib/oauth/google";
 import { prisma } from "@/lib/prisma";
 import { classifyHttpErrorRetryable, PlatformApiError } from "../publishing/retry";
-import { validateForPlatform } from "../publishing/validation";
+import { isLongFormDuration, validateForPlatform } from "../publishing/validation";
 import type { PlatformAdapter, PublishInput, PublishResult } from "./types";
 
 const execFileAsync = promisify(execFile);
@@ -400,6 +400,67 @@ async function uploadOptionalCaption(
     return err.message;
   }
   return "SRT captions uploaded";
+}
+
+export function buildYouTubeRemoteUrl(
+  videoId: string,
+  meta?: { durationMs?: number | null; width?: number | null; height?: number | null }
+): string {
+  const isLandscape =
+    meta?.width != null && meta?.height != null && meta.width > meta.height;
+  if (isLongFormDuration(meta?.durationMs) || isLandscape) {
+    return `https://www.youtube.com/watch?v=${videoId}`;
+  }
+  return `https://youtube.com/shorts/${videoId}`;
+}
+
+export function extractYouTubePlaylistId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+      const list = new URL(trimmed).searchParams.get("list")?.trim();
+      return list && /^[a-zA-Z0-9_-]{10,100}$/.test(list) ? list : null;
+    }
+  } catch {
+    return null;
+  }
+  return /^[a-zA-Z0-9_-]{10,100}$/.test(trimmed) ? trimmed : null;
+}
+
+export async function addVideoToYouTubePlaylist(opts: {
+  videoId: string;
+  playlistId: string;
+  accessToken: string;
+  fetchImpl?: typeof fetch;
+}): Promise<string> {
+  const res = await fetchWithTimeout(
+    `${YT_PLAYLIST_ITEMS_URL}?part=snippet`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${opts.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+      },
+      body: JSON.stringify({
+        snippet: {
+          playlistId: opts.playlistId,
+          resourceId: {
+            kind: "youtube#video",
+            videoId: opts.videoId,
+          },
+        },
+      }),
+    },
+    DEFAULT_API_TIMEOUT_MS,
+    opts.fetchImpl ?? fetch
+  );
+  if (!res.ok) {
+    const err = await parseGoogleApiError(res, "Playlist skipped");
+    return err.message;
+  }
+  return `Added to playlist ${opts.playlistId}`;
 }
 
 export function classifyYouTubeVideoRemoteStatus(status?: {
@@ -836,7 +897,11 @@ export const youtubeAdapter: PlatformAdapter = {
       });
     }
 
-    const remoteUrl = `https://youtube.com/shorts/${videoId}`;
+    const remoteUrl = buildYouTubeRemoteUrl(videoId, {
+      durationMs: input.durationMs,
+      width: input.width,
+      height: input.height,
+    });
 
     // Persist remotePostId and clear resumable session URI immediately
     await prisma.publishJob.update({
@@ -882,6 +947,25 @@ export const youtubeAdapter: PlatformAdapter = {
         if (captionNote) notes.push(captionNote);
       } else {
         notes.push("Captions skipped (reconnect with youtube.force-ssl scope to enable .srt).");
+      }
+    }
+
+    // 5. Optional playlist assignment (only if youtube.force-ssl scope was granted)
+    const playlistId = extractYouTubePlaylistId(input.platformOptions.playlistId);
+    if (playlistId) {
+      if (scopes.includes(YOUTUBE_CAPTION_SCOPE)) {
+        const playlistNote = await addVideoToYouTubePlaylist({
+          videoId,
+          playlistId,
+          accessToken,
+        }).catch(
+          (e: unknown) => `Playlist skipped: ${e instanceof Error ? e.message : "unknown error"}`
+        );
+        if (playlistNote) notes.push(playlistNote);
+      } else {
+        notes.push(
+          "Playlist skipped (reconnect with youtube.force-ssl scope to assign playlists)."
+        );
       }
     }
 

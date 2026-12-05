@@ -78,20 +78,40 @@ export function shouldPostAutoFbStory(
 export function buildFacebookStoryFfmpegArgs(
   inputPath: string,
   outputPath: string,
-  maxDurationSec = FB_STORY_DEFAULT_MAX_DURATION_SEC
+  maxDurationSec = FB_STORY_DEFAULT_MAX_DURATION_SEC,
+  opts?: { isLandscape?: boolean; startOffsetSec?: number }
 ): string[] {
   const clampedSec = Math.max(3, Math.min(58, Math.round(maxDurationSec)));
   const fadeStartSec = Math.max(0, clampedSec - 1.5);
+  const startOffset =
+    opts?.startOffsetSec != null && Number.isFinite(opts.startOffsetSec) && opts.startOffsetSec > 0
+      ? Math.floor(opts.startOffsetSec)
+      : 0;
+
+  const videoFilterArgs = opts?.isLandscape
+    ? [
+        "-filter_complex",
+        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg];[0:v]scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1,format=yuv420p[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "0:a?",
+      ]
+    : [
+        "-vf",
+        "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,format=yuv420p",
+      ];
+
   return [
     "-y",
     "-loglevel",
     "error",
+    ...(startOffset > 0 ? ["-ss", String(startOffset)] : []),
     "-i",
     inputPath,
     "-t",
     String(clampedSec),
-    "-vf",
-    "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,format=yuv420p",
+    ...videoFilterArgs,
     "-c:v",
     "libx264",
     "-preset",
@@ -132,10 +152,21 @@ export function buildFacebookStoryFfmpegArgs(
 async function prepareFacebookStoryClip(
   inputPath: string,
   durationMs: number | null | undefined,
-  maxDurationSec = FB_STORY_DEFAULT_MAX_DURATION_SEC
+  maxDurationSec = FB_STORY_DEFAULT_MAX_DURATION_SEC,
+  opts?: { isLandscape?: boolean; startOffsetSec?: number }
 ): Promise<{ uploadPath: string; uploadSizeBytes: number; cleanupPath: string | null }> {
   const stat = fs.statSync(/*turbopackIgnore: true*/ inputPath);
-  if (durationMs != null && durationMs > 0 && durationMs <= maxDurationSec * 1000) {
+  const startOffset =
+    opts?.startOffsetSec != null && Number.isFinite(opts.startOffsetSec) && opts.startOffsetSec > 0
+      ? Math.floor(opts.startOffsetSec)
+      : 0;
+  if (
+    !opts?.isLandscape &&
+    startOffset === 0 &&
+    durationMs != null &&
+    durationMs > 0 &&
+    durationMs <= maxDurationSec * 1000
+  ) {
     return {
       uploadPath: inputPath,
       uploadSizeBytes: stat.size,
@@ -151,7 +182,10 @@ async function prepareFacebookStoryClip(
   try {
     await execFileAsync(
       "ffmpeg",
-      buildFacebookStoryFfmpegArgs(inputPath, tmpOut, maxDurationSec),
+      buildFacebookStoryFfmpegArgs(inputPath, tmpOut, maxDurationSec, {
+        isLandscape: opts?.isLandscape,
+        startOffsetSec: startOffset,
+      }),
       { maxBuffer: 10 * 1024 * 1024 }
     );
     const outStat = fs.statSync(/*turbopackIgnore: true*/ tmpOut);
@@ -321,6 +355,8 @@ export async function processPendingAutoFbStories(nowMs = Date.now()): Promise<{
           sourceProjectSlug: true,
           originalName: true,
           durationMs: true,
+          width: true,
+          height: true,
         },
       },
     },
@@ -376,10 +412,27 @@ export async function processPendingAutoFbStories(nowMs = Date.now()): Promise<{
             reason: `Source MP4 not found for "${job.video.sourceProjectSlug ?? job.video.originalName}".`,
           };
         } else {
+          const durationSec = job.video.durationMs ? job.video.durationMs / 1000 : null;
+          const rawStartOffset =
+            typeof opts.fbStoryStartOffsetSec === "number" &&
+            Number.isFinite(opts.fbStoryStartOffsetSec) &&
+            opts.fbStoryStartOffsetSec > 0
+              ? opts.fbStoryStartOffsetSec
+              : 0;
+          const startOffsetSec =
+            durationSec != null && rawStartOffset > Math.max(0, durationSec - 5)
+              ? Math.max(0, Math.floor(durationSec - 5))
+              : rawStartOffset;
+          const isLandscape =
+            job.video.width != null &&
+            job.video.height != null &&
+            job.video.width > job.video.height;
+
           const prepared = await prepareFacebookStoryClip(
             sourcePath,
             job.video.durationMs,
-            maxDurationSec
+            maxDurationSec,
+            { isLandscape, startOffsetSec }
           );
           cleanupPath = prepared.cleanupPath;
           const { accessToken, platformAccountId: pageId } = await getValidMetaAccountToken(

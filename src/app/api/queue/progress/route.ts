@@ -22,6 +22,8 @@ export async function GET() {
             originalName: true,
             storagePath: true,
             thumbnail9x16Path: true,
+            thumbnail16x9Path: true,
+            durationMs: true,
             sizeBytes: true,
           },
         },

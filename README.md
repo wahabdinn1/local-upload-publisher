@@ -1,29 +1,30 @@
 # Local Social Publisher
 
-Self-hosted local publishing studio for batch-importing short-form video kits, scheduling cross-platform uploads, and tracking performance across **YouTube Shorts**, **Facebook Reels / Page Video**, **Instagram Reels**, and **TikTok** (Direct Post, Inbox Drafts, or Assisted workflow).
+Self-hosted local publishing studio for batch-importing short-form and long-form video kits, scheduling cross-platform uploads, and tracking performance across **YouTube (Shorts & Standard Video)**, **Facebook Reels / Page Video**, **Instagram Reels**, and **TikTok** (Direct Post, Inbox Drafts, or Assisted workflow).
 
 The web dashboard runs on `http://127.0.0.1:3000`, stores job state, metric snapshots, and AES-256-GCM encrypted OAuth tokens in local SQLite (WAL mode with `PRAGMA foreign_keys = ON`), and pairs with a standalone background worker that handles uploads, disconnect recovery, auto-comments, folder watching, status reconciliation, and an optional Cloudflare Quick Tunnel for Full HD Instagram Reels.
 
 ## Features
 
-- **Project Kit Library (`/library`):** Scans flat (`projects/<slug>`) and nested season folders (`projects/season-1/<slug>`, `projects/season-2/<slug>`, …) under `HUBZ_PROJECTS_ROOT`. Imports Hubz MP4s in **zero-copy mode** (`storagePath = hubz/<slug>` — playback and worker uploads read directly from the source project folder while thumbnails and `.srt` stay cached in `./media/`), includes 1-click **Free duplicate MP4s** to migrate legacy copies, fast-path **Sync all kits** (`size + mtime` skip for unchanged projects, zero disk re-parsing for already-imported kits), per-project **Refresh**, Season filter, search, and pagination.
-- **Per-Platform Batch Composer (`/compose`):** Select multiple reels (with Season filter and search), drag-and-drop to order, set a staggered Asia/Jakarta (WIB) cadence, and customize separate titles, descriptions/captions, and tags per platform across five tabs (**YouTube Shorts**, **Facebook**, **Instagram**, **TikTok**, **Options & credits**) in a single transactional batch submit. Automatically skips channels where a video is already published.
-- **Live Queue & Calendar (`/queue`, `/calendar`, `/history`):** Real-time upload throughput meter, **Retry all**, **Publish now** (including immediate publish for YouTube Studio scheduled videos), WIB **Reschedule**, 5-minute + 1-click remote status reconciliation, and actual-publish-date calendar sync.
-- **Cross-Platform Analytics (`/analytics`, `/analytics/compare`, `/analytics/[videoId]`):** Syncs live metrics from YouTube Data API v3, Meta Graph API v22, and TikTok Display API v2 (`views`, `likes`, `comments`, `reach`, `saves`, `shares`) every 30 minutes or on demand. Includes KPI sparklines, 2/3 **Views trend** (`Daily | Weekly | Monthly`) + 1/3 **Platform share** donut hero, a dedicated **Video comparison** page (`/analytics/compare`, 2–4 videos), sortable/searchable/paginated leaderboard, and a per-video detail page with zero-copy MP4 preview.
+- **Project Kit Library (`/library`):** Scans flat (`projects/<slug>`) and nested season folders (`projects/season-1/<slug>`, `projects/season-2/<slug>`, …) under `HUBZ_PROJECTS_ROOT`. Imports Hubz MP4s in **zero-copy mode** (`storagePath = hubz/<slug>`: playback and worker uploads read directly from the source project folder while thumbnails and `.srt` stay cached in `./media/`), includes 1-click **Free duplicate MP4s** to migrate legacy copies, fast-path **Sync all kits** (`size + mtime` skip for unchanged projects, zero disk re-parsing for already-imported kits), per-project **Refresh**, Format (`Short-form` / `Long-form`) & Season filters, `16:9` / `9:16` thumbnail fallbacks, search, and pagination.
+- **Per-Platform Batch Composer (`/compose`):** Select multiple videos (with Format & Season filters and search), drag-and-drop to order, set a staggered Asia/Jakarta (WIB) cadence, and customize separate titles, descriptions/captions, tags, optional YouTube Playlist ID/URL, and Facebook Story teaser offset across five tabs (**YouTube**, **Facebook**, **Instagram**, **TikTok**, **Options & credits**) in a single transactional batch submit. Automatically skips already-published channels and auto-skips Instagram & TikTok for long-form videos (`> 180s`) so short-form and long-form videos can be queued together.
+- **Live Queue & Calendar (`/queue`, `/calendar`, `/history`):** Real-time upload throughput meter, inline **Edit** dialog (title, caption, pinned comment, WIB schedule) for queued/failed jobs, **Retry all**, **Publish now** (including immediate publish for YouTube Studio scheduled videos), WIB **Reschedule**, 5-minute + 1-click remote status reconciliation, and actual-publish-date calendar sync.
+- **Cross-Platform Analytics (`/analytics`, `/analytics/compare`, `/analytics/[videoId]`):** Syncs live metrics from YouTube Data API v3, Meta Graph API v22, and TikTok Display API v2 (`views`, `likes`, `comments`, `reach`, `saves`, `shares`) every 30 minutes or on demand. Includes KPI sparklines, 2/3 **Views trend** (`Daily | Weekly | Monthly`) + 1/3 **Platform share** donut hero, a dedicated **Video comparison** page (`/analytics/compare`, 2 to 4 videos), sortable/searchable/paginated leaderboard, and a per-video detail page with zero-copy MP4 preview.
 - **Automation (`/settings` & worker):**
   - **Auto-Comment:** Idempotent first-comment posting after a video goes live on YouTube, Facebook, and Instagram, with status badges (`Commented`, `Skipped`, `Failed`) in History and Video Detail.
+  - **Auto Facebook Story Teaser:** Optional 30s vertical `9:16` teaser posted to Facebook Story 5 minutes after a Facebook Reel/Page Video goes live (supports start-offset skip and automatic `1080x1920` blurred-background framing for `16:9` landscape videos).
   - **Auto-Import Folder Watcher:** Optional 60-second background scan that imports newly rendered MP4s (once stable for 15s) and refreshes edited metadata kits automatically.
-  - **Instagram 1080p Full HD Tunnel:** Toggleable in `/settings`; runs an isolated HMAC-signed media server (`127.0.0.1:3001`) behind a local `cloudflared` Quick Tunnel (with `/health` liveness probing, automatic tunnel restart, 5m–15m backoff on Cloudflare `429` rate limits, and automatic fallback to direct `rupload.facebook.com` on `2207077` pull failures).
+  - **Instagram 1080p Full HD Tunnel:** Toggleable in `/settings`; runs an isolated HMAC-signed media server (`127.0.0.1:3001`) behind a local `cloudflared` Quick Tunnel (with `/health` liveness probing, automatic tunnel restart, 5m to 15m backoff on Cloudflare `429` rate limits, and automatic fallback to direct `rupload.facebook.com` on `2207077` pull failures).
 
 ## Current Status
 
 | Area | Scope | Status |
 | --- | --- | --- |
 | Core Studio | Password gate, SQLite WAL + `foreign_keys = ON` via Prisma 7, nested-season & zero-copy Kit Importer + fast-path sync, Season filters, per-platform Batch Composer, Queue controls, Calendar, History, Settings, compact Accounts table, Neobrutalism Yellow Light/Dark responsive UI | Live |
-| YouTube Shorts | Google OAuth 2.0 (popup + CSRF/PKCE), 2 MiB chunked resumable upload with `Range` resume, anti-duplicate guard, native `publishAt` + Publish Now, custom thumbnails, `.srt` captions, first-comment, metrics sync | Live |
-| Facebook Reels & Page Video | Meta OAuth (popup + CSRF + long-lived Page tokens), `video_reels` via `rupload` with TCP backpressure, automatic Page Video fallback (`> 90s`), native scheduling, first-comment, metrics sync | Live |
-| Instagram Reels | Two live modes in `/settings`: Full HD 1080x1920 via auto-managed Cloudflare Quick Tunnel (`video_url` + custom 9:16 `cover_url` + H.264/bt709 normalization) with automatic `2207077` fallback to direct `rupload`, first-comment, Graph v22 insights sync | Live |
-| TikTok | TikTok Login Kit OAuth 2.0 (popup + CSRF + hex S256 PKCE), chunked `FILE_UPLOAD` for **Direct Post** (`video.publish`) and **Inbox Drafts** (`video.upload`), Display API v2 metrics sync (`video.list`), plus Assisted workflow fallback when disconnected | Live |
+| YouTube (Shorts & Video) | Google OAuth 2.0 (popup + CSRF/PKCE), 2 MiB chunked resumable upload with `Range` resume, anti-duplicate guard, automatic `/watch?v=` vs `/shorts/` URLs, native `publishAt` + Publish Now, custom thumbnails, `.srt` captions, optional playlist assignment, first-comment, metrics sync | Live |
+| Facebook Reels & Page Video | Meta OAuth (popup + CSRF + long-lived Page tokens), `video_reels` via `rupload` with TCP backpressure, automatic Page Video fallback (`> 90s`) with resumable chunked uploads & custom thumbnail (`thumb`), native scheduling, optional 30s Auto FB Story teaser (`9:16` blur-bg for landscape), first-comment, metrics sync | Live |
+| Instagram Reels | Short-form (`<= 180s`, denied for long-form); two live modes in `/settings`: Full HD 1080x1920 via auto-managed Cloudflare Quick Tunnel (`video_url` + custom 9:16 `cover_url` + H.264/bt709 normalization) with automatic `2207077` fallback to direct `rupload`, first-comment, Graph v22 insights sync | Live |
+| TikTok | Short-form (`<= 180s`, denied for long-form); TikTok Login Kit OAuth 2.0 (popup + CSRF + hex S256 PKCE), chunked `FILE_UPLOAD` for **Direct Post** (`video.publish`) and **Inbox Drafts** (`video.upload`), Display API v2 metrics sync (`video.list`), plus Assisted workflow fallback when disconnected | Live |
 | Analytics & Automation | KPI sparklines, Daily/Weekly/Monthly stacked trends, Platform share donut, `/analytics/compare` side-by-side view, `/analytics/[videoId]` detail view, 30-min metrics sync, 60-sec Auto-Import watcher | Live |
 
 ## Tech Stack
@@ -36,7 +37,7 @@ The web dashboard runs on `http://127.0.0.1:3000`, stores job state, metric snap
 
 ## Prerequisites
 
-- Node.js 22+ and `pnpm`
+- Node.js 22+ (pinned to `24` in `.node-version` for `fnm` / version managers) and `pnpm`
 - `ffmpeg` and `ffprobe` available in `PATH`
 - Optional: Docker for containerized runs
 
@@ -195,10 +196,10 @@ Switch between two delivery modes live in `/settings`:
 
 | Platform | Duration | Scheduling Mode | Key Constraints |
 | --- | --- | --- | --- |
-| YouTube Shorts | Up to 180s | Native `publishAt` (worker uploads when `READY`) | Title max 100 chars, description max 5,000 chars, tags max 500 chars, category configurable in `/settings`, default 100 inserts/day |
-| Facebook Reels | 3s to 90s (strict) | Native `scheduled_publish_time` (10m to 29d) | Videos over 90s fall back to Page Video (`/{page-id}/videos`, 10m to 180d native schedule), 30 Reels/24h |
-| Instagram Reels | 3s to 15m | Local worker trigger at scheduled WIB time | Caption max 2,200 chars (no separate API title field), Full HD tunnel or direct `rupload`, 100 posts/24h |
-| TikTok | 3s to 10m recommended | Local worker trigger (`DIRECT_POST` / `INBOX_DRAFT`) or Assisted fallback | Caption max 2,200 chars, single-chunk (`<= 64 MiB`) or 10 MiB chunked `FILE_UPLOAD`, sandbox apps default to `SELF_ONLY` |
+| YouTube | Shorts up to 180s; > 180s or landscape uploads as standard Video (`/watch?v=`) | Native `publishAt` (worker uploads when `READY`) | Title max 100 chars, description max 5,000 chars, tags max 500 chars, optional playlist assignment (requires `youtube.force-ssl`), category configurable in `/settings`, default 100 inserts/day |
+| Facebook | Reels: 3s to 90s; > 90s auto-switches to Page Video (`/{page-id}/videos`) | Native `scheduled_publish_time` (Reels 10m to 29d; Page Video 10m to 180d) | Resumable chunked uploads + custom thumbnail on Page Video, optional 30s Auto FB Story teaser (`9:16` blur-bg for landscape), 30 Reels/24h |
+| Instagram Reels | 3s to 180s (denied for long-form > 180s) | Local worker trigger at scheduled WIB time | Auto-skipped for long-form in `/compose`, caption max 2,200 chars, Full HD tunnel or direct `rupload`, 100 posts/24h |
+| TikTok | 3s to 180s (denied for long-form > 180s) | Local worker trigger (`DIRECT_POST` / `INBOX_DRAFT`) or Assisted fallback | Auto-skipped for long-form in `/compose`, caption max 2,200 chars, single-chunk (`<= 64 MiB`) or 10 MiB chunked `FILE_UPLOAD`, sandbox apps default to `SELF_ONLY` |
 
 ## Scripts
 
@@ -209,7 +210,7 @@ pnpm worker:dev     # Background worker with tsx watch
 pnpm db:generate    # Regenerate Prisma client
 pnpm db:migrate-dev # Apply SQLite migrations in development
 pnpm lint           # ESLint check
-pnpm test           # 76 unit tests (analytics, automation, composer, parser, platforms, tunnel, hardening)
+pnpm test           # 84 unit tests (analytics, automation, composer, parser, platforms, tunnel, hardening)
 pnpm build          # Production Next.js standalone build
 pnpm worker:build   # Bundle worker to dist/worker/main.mjs via esbuild
 ```

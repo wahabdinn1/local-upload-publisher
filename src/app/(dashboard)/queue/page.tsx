@@ -20,6 +20,8 @@ export default async function QueuePage() {
             originalName: true,
             storagePath: true,
             thumbnail9x16Path: true,
+            thumbnail16x9Path: true,
+            durationMs: true,
             sizeBytes: true,
           },
         },

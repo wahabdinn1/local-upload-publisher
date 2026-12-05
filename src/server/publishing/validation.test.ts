@@ -62,7 +62,7 @@ test("YouTube Shorts accepts 94.31s video (up to 180s) and validates title", () 
   assert.equal(valid.length, 0);
 });
 
-test("Instagram Reels accepts 94.31s with >90s distribution warning and no error", () => {
+test("Instagram Reels accepts 94.31s with >90s distribution warning and denies long-form (>180s)", () => {
   const now = new Date("2026-11-25T10:00:00Z");
   const scheduledAt = new Date("2026-11-26T11:30:00Z");
 
@@ -77,6 +77,46 @@ test("Instagram Reels accepts 94.31s with >90s distribution warning and no error
   });
   assert.equal(issues.some((i) => i.level === "error"), false);
   assert.equal(issues.some((i) => i.code === "IG_REELS_OVER_90S_DISTRIBUTION"), true);
+
+  const atLimit = validateForPlatform({
+    platform: "INSTAGRAM",
+    durationMs: 180_000,
+    width: 1080,
+    height: 1920,
+    caption: "Caption IG #KisahIslami",
+    scheduledAt,
+    now,
+  });
+  assert.equal(atLimit.some((i) => i.level === "error"), false);
+  assert.equal(atLimit.some((i) => i.code === "IG_REELS_OVER_90S_DISTRIBUTION"), true);
+
+  const longform = validateForPlatform({
+    platform: "INSTAGRAM",
+    durationMs: 310_000,
+    width: 1920,
+    height: 1080,
+    caption: "Long-form video",
+    scheduledAt,
+    now,
+  });
+  assert.equal(
+    longform.some((i) => i.level === "error" && i.code === "IG_LONGFORM_DENIED"),
+    true
+  );
+
+  const tooShort = validateForPlatform({
+    platform: "INSTAGRAM",
+    durationMs: 2_000,
+    width: 1080,
+    height: 1920,
+    caption: "Too short",
+    scheduledAt,
+    now,
+  });
+  assert.equal(
+    tooShort.some((i) => i.level === "error" && i.code === "IG_REELS_DURATION"),
+    true
+  );
 });
 
 test("TikTok validates clean for INBOX_DRAFT, warns for ASSISTED, and rejects >2200 char caption", () => {
@@ -130,6 +170,18 @@ test("TikTok validates clean for INBOX_DRAFT, warns for ASSISTED, and rejects >2
     platformOptions: { mode: "INBOX_DRAFT" },
   });
   assert.equal(tooLong.some((i) => i.level === "error" && i.code === "TIKTOK_CAPTION_TOO_LONG"), true);
+
+  const longform = validateForPlatform({
+    platform: "TIKTOK",
+    durationMs: 310_000,
+    width: 1920,
+    height: 1080,
+    caption: "Long-form video",
+    scheduledAt,
+    now,
+    platformOptions: { mode: "DIRECT_POST" },
+  });
+  assert.equal(longform.some((i) => i.level === "error" && i.code === "TIKTOK_LONGFORM_DENIED"), true);
 });
 
 test("resolveQueuedJobStatus keeps Facebook 2m-10m slots as SCHEDULED to avoid premature live publish", () => {

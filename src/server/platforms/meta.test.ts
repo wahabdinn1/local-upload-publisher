@@ -4,7 +4,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildFacebookPageVideoFinishParams, buildFacebookReelFinishParams } from "./facebook";
+import {
+  buildFacebookPageVideoFinishParams,
+  buildFacebookReelFinishParams,
+  parseSavedPageVideoSession,
+} from "./facebook";
 import {
   buildInstagramContainerParams,
   buildInstagramTunnelHdFfmpegArgs,
@@ -386,4 +390,28 @@ test("probeMetaRuploadProgress flags expired sessions on 404/410 or EXPIRED stat
   });
   assert.equal(partial.expired, false);
   assert.equal(partial.bytesTransferred, 4096);
+});
+
+test("parseSavedPageVideoSession restores valid Page Video chunk session and rejects mismatched size", () => {
+  const raw = JSON.stringify({
+    mode: "VIDEO",
+    uploadSessionId: "sess_99",
+    videoId: "fb_vid_1",
+    startOffset: 1024,
+    endOffset: 4096,
+    fileSize: 8192,
+  });
+
+  const valid = parseSavedPageVideoSession(raw, 8192);
+  assert.deepEqual(valid, {
+    mode: "VIDEO",
+    uploadSessionId: "sess_99",
+    videoId: "fb_vid_1",
+    startOffset: 1024,
+    endOffset: 4096,
+    fileSize: 8192,
+  });
+
+  assert.equal(parseSavedPageVideoSession(raw, 9999), null);
+  assert.equal(parseSavedPageVideoSession("not-json", 8192), null);
 });

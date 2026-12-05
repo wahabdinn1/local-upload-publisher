@@ -16,6 +16,12 @@ export type ValidationCandidate = {
 const MINUTE_MS = 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+export const LONGFORM_MIN_DURATION_SEC = 180;
+
+export function isLongFormDuration(durationMs: number | null | undefined): boolean {
+  return durationMs != null && durationMs > LONGFORM_MIN_DURATION_SEC * 1000;
+}
+
 export function resolveQueuedJobStatus(opts: {
   platform: Platform;
   accountId: string | null | undefined;
@@ -78,11 +84,11 @@ export function validateForPlatform(input: ValidationCandidate): ValidationIssue
         message: `YouTube description max length is 5,000 characters (currently ${fullCaption.length}).`,
       });
     }
-    if (durationSec != null && durationSec > 180) {
+    if (durationSec != null && durationSec > LONGFORM_MIN_DURATION_SEC) {
       issues.push({
         level: "warning",
         code: "YT_EXCEEDS_SHORTS_180S",
-        message: `Duration ${durationSec.toFixed(1)}s exceeds the 180s YouTube Shorts limit; it will upload as a standard video.`,
+        message: `Duration ${durationSec.toFixed(1)}s exceeds the ${LONGFORM_MIN_DURATION_SEC}s YouTube Shorts limit; it will upload as a standard video.`,
       });
     }
     if (leadMs < -MINUTE_MS) {
@@ -124,17 +130,23 @@ export function validateForPlatform(input: ValidationCandidate): ValidationIssue
   }
 
   if (input.platform === "INSTAGRAM") {
-    if (durationSec != null && (durationSec < 3 || durationSec > 900)) {
+    if (durationSec != null && durationSec < 3) {
       issues.push({
         level: "error",
         code: "IG_REELS_DURATION",
-        message: `Instagram Reels API supports 3 seconds to 15 minutes (this video is ${durationSec.toFixed(1)}s).`,
+        message: `Instagram Reels requires at least 3 seconds (this video is ${durationSec.toFixed(1)}s).`,
+      });
+    } else if (durationSec != null && durationSec > LONGFORM_MIN_DURATION_SEC) {
+      issues.push({
+        level: "error",
+        code: "IG_LONGFORM_DENIED",
+        message: `Instagram is disabled for long-form videos over ${LONGFORM_MIN_DURATION_SEC}s (this video is ${durationSec.toFixed(1)}s). Uncheck Instagram to schedule on other platforms.`,
       });
     } else if (durationSec != null && durationSec > 90) {
       issues.push({
         level: "warning",
         code: "IG_REELS_OVER_90S_DISTRIBUTION",
-        message: `Duration ${durationSec.toFixed(1)}s is accepted by Instagram Reels API (max 15m), though Reels tab distribution favors ≤ 90s.`,
+        message: `Duration ${durationSec.toFixed(1)}s is accepted by Instagram Reels (max ${LONGFORM_MIN_DURATION_SEC}s), though Reels tab distribution favors ≤ 90s.`,
       });
     }
     if (fullCaption.length > 2200) {
@@ -154,11 +166,17 @@ export function validateForPlatform(input: ValidationCandidate): ValidationIssue
         message: `TikTok caption max length is 2,200 characters (currently ${fullCaption.length}).`,
       });
     }
-    if (durationSec != null && (durationSec < 3 || durationSec > 600)) {
+    if (durationSec != null && durationSec > LONGFORM_MIN_DURATION_SEC) {
+      issues.push({
+        level: "error",
+        code: "TIKTOK_LONGFORM_DENIED",
+        message: `TikTok is disabled for long-form videos over ${LONGFORM_MIN_DURATION_SEC}s (this video is ${durationSec.toFixed(1)}s). Uncheck TikTok to schedule on other platforms.`,
+      });
+    } else if (durationSec != null && durationSec < 3) {
       issues.push({
         level: "warning",
         code: "TIKTOK_DURATION_LIMIT",
-        message: `TikTok video uploads recommend 3 seconds to 10 minutes (this video is ${durationSec.toFixed(1)}s).`,
+        message: `TikTok video uploads recommend at least 3 seconds (this video is ${durationSec.toFixed(1)}s).`,
       });
     }
     if (opts.mode !== "INBOX_DRAFT" && opts.mode !== "DIRECT_POST") {

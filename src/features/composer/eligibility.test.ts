@@ -47,7 +47,36 @@ test("partitionVideosByEligibility handles empty platform selection without hidi
   const result = partitionVideosByEligibility(sampleVideos, []);
   assert.equal(result.ready.length, 3);
   assert.equal(result.completed.length, 0);
+  assert.equal(result.ineligible.length, 0);
   assert.equal(countEligibleJobs(result.ready), 0);
+});
+
+test("partitionVideosByEligibility auto-skips Instagram and TikTok for long-form (>180s) and separates short-form-only channels into ineligible", () => {
+  const mixed = [
+    { id: "short", publishedPlatforms: [], durationMs: 90_000 },
+    { id: "long", publishedPlatforms: [], durationMs: 320_000 },
+  ];
+
+  const multi = partitionVideosByEligibility(mixed, ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"]);
+  assert.equal(multi.ready.length, 2);
+  assert.equal(multi.ineligible.length, 0);
+  assert.deepEqual(multi.ready[0].pendingPlatforms, ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"]);
+  assert.deepEqual(multi.ready[0].deniedPlatforms, []);
+  assert.deepEqual(multi.ready[1].pendingPlatforms, ["YOUTUBE", "FACEBOOK"]);
+  assert.deepEqual(multi.ready[1].deniedPlatforms, ["INSTAGRAM", "TIKTOK"]);
+  assert.equal(countEligibleJobs(multi.ready), 6);
+
+  const shortOnly = partitionVideosByEligibility(mixed, ["INSTAGRAM", "TIKTOK"]);
+  assert.deepEqual(
+    shortOnly.ready.map((r) => r.video.id),
+    ["short"]
+  );
+  assert.equal(shortOnly.completed.length, 0);
+  assert.deepEqual(
+    shortOnly.ineligible.map((i) => i.video.id),
+    ["long"]
+  );
+  assert.deepEqual(shortOnly.ineligible[0].deniedPlatforms, ["INSTAGRAM", "TIKTOK"]);
 });
 
 test("resolvePlatformDraftCopy routes distinct titles, captions, and hashtags per platform", () => {

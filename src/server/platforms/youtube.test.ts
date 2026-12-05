@@ -12,8 +12,11 @@ import {
   PlatformApiError,
 } from "../publishing/retry";
 import {
+  addVideoToYouTubePlaylist,
+  buildYouTubeRemoteUrl,
   buildYouTubeUploadMetadata,
   classifyYouTubeVideoRemoteStatus,
+  extractYouTubePlaylistId,
   findRecentUploadedYouTubeVideo,
   parseGoogleRangeHeader,
   probeResumableUploadOffset,
@@ -376,6 +379,56 @@ test("publishYouTubeVideoNow sends PUT videos?part=status with privacyStatus=pub
     status: {
       privacyStatus: "public",
       selfDeclaredMadeForKids: false,
+    },
+  });
+});
+
+test("buildYouTubeRemoteUrl uses watch?v= for long-form or landscape videos and /shorts/ for vertical short-form", () => {
+  assert.equal(
+    buildYouTubeRemoteUrl("abc123", { durationMs: 90_000, width: 1080, height: 1920 }),
+    "https://youtube.com/shorts/abc123"
+  );
+  assert.equal(
+    buildYouTubeRemoteUrl("long999", { durationMs: 320_000, width: 1080, height: 1920 }),
+    "https://www.youtube.com/watch?v=long999"
+  );
+  assert.equal(
+    buildYouTubeRemoteUrl("wide777", { durationMs: 120_000, width: 1920, height: 1080 }),
+    "https://www.youtube.com/watch?v=wide777"
+  );
+});
+
+test("extractYouTubePlaylistId parses raw IDs and playlist URLs and addVideoToYouTubePlaylist posts to playlistItems", async () => {
+  assert.equal(extractYouTubePlaylistId("PL1234567890abcdef"), "PL1234567890abcdef");
+  assert.equal(
+    extractYouTubePlaylistId("https://www.youtube.com/playlist?list=PL_Season01_XYZ123"),
+    "PL_Season01_XYZ123"
+  );
+  assert.equal(extractYouTubePlaylistId("short"), null);
+  assert.equal(extractYouTubePlaylistId(""), null);
+
+  let calledUrl = "";
+  let calledBody: Record<string, unknown> | null = null;
+  const note = await addVideoToYouTubePlaylist({
+    videoId: "vid_42",
+    playlistId: "PL1234567890abcdef",
+    accessToken: "yt-tok",
+    fetchImpl: async (url, init) => {
+      calledUrl = String(url);
+      calledBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(JSON.stringify({ id: "pli_1" }), { status: 200 });
+    },
+  });
+
+  assert.equal(note, "Added to playlist PL1234567890abcdef");
+  assert.ok(calledUrl.includes("/youtube/v3/playlistItems?part=snippet"));
+  assert.deepEqual(calledBody, {
+    snippet: {
+      playlistId: "PL1234567890abcdef",
+      resourceId: {
+        kind: "youtube#video",
+        videoId: "vid_42",
+      },
     },
   });
 });

@@ -48,6 +48,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import type { ParsedHubzKit } from "@/features/hubz-importer/parser";
+import { isLongFormDuration } from "@/server/publishing/validation";
 import type { ScannedHubzProject } from "@/features/hubz-importer/scanner";
 import { formatBytes, formatDurationMs } from "@/lib/time";
 import { buildPaginationItems } from "@/server/analytics/metrics";
@@ -88,6 +89,13 @@ type ScanResult = {
 };
 
 type ReelFilter = "ALL" | "UNSCHEDULED" | "SCHEDULED";
+type FormatFilter = "ALL" | "SHORT" | "LONG";
+
+const FORMAT_FILTER_LABELS: Record<FormatFilter, string> = {
+  ALL: "All formats",
+  SHORT: "Short-form (≤3m)",
+  LONG: "Long-form (>3m)",
+};
 
 const REEL_FILTER_TABS: Array<{ id: ReelFilter; label: string }> = [
   { id: "ALL", label: "All" },
@@ -126,6 +134,7 @@ export function LibraryClient({
   const [importedPanelOpen, setImportedPanelOpen] = useState(false);
   const [importedSearch, setImportedSearch] = useState("");
   const [reelFilter, setReelFilter] = useState<ReelFilter>("ALL");
+  const [formatFilter, setFormatFilter] = useState<FormatFilter>("ALL");
   const [seasonFilter, setSeasonFilter] = useState<string>("ALL");
   const [reelSearch, setReelSearch] = useState("");
   const [reelPageSize, setReelPageSize] = useState<number>(12);
@@ -361,6 +370,8 @@ export function LibraryClient({
     return videos.filter((v) => {
       if (reelFilter === "UNSCHEDULED" && v.jobCount > 0) return false;
       if (reelFilter === "SCHEDULED" && v.jobCount === 0) return false;
+      if (formatFilter === "SHORT" && isLongFormDuration(v.durationMs)) return false;
+      if (formatFilter === "LONG" && !isLongFormDuration(v.durationMs)) return false;
       if (seasonFilter !== "ALL" && v.season !== seasonFilter) return false;
       if (!q) return true;
       return (
@@ -371,7 +382,7 @@ export function LibraryClient({
         (v.kit?.projectTitle ?? "").toLowerCase().includes(q)
       );
     });
-  }, [videos, reelFilter, seasonFilter, reelSearch]);
+  }, [videos, reelFilter, formatFilter, seasonFilter, reelSearch]);
 
   const totalReelPages = Math.max(1, Math.ceil(filteredVideos.length / reelPageSize));
   const safeReelPage = Math.min(reelPage, totalReelPages);
@@ -717,6 +728,28 @@ export function LibraryClient({
                 })}
               </div>
 
+              <Select
+                items={FORMAT_FILTER_LABELS}
+                value={formatFilter}
+                onValueChange={(val) => {
+                  if (!val) return;
+                  setFormatFilter(val as FormatFilter);
+                  setReelPage(1);
+                }}
+              >
+                <SelectTrigger
+                  aria-label="Filter by video format"
+                  className="h-9 w-[150px] bg-secondary-background text-foreground text-xs font-bold"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ALL">All formats</SelectItem>
+                  <SelectItem value="SHORT">Short-form (≤3m)</SelectItem>
+                  <SelectItem value="LONG">Long-form (&gt;3m)</SelectItem>
+                </SelectContent>
+              </Select>
+
               {availableSeasons.length > 0 && (
                 <Select
                   items={seasonFilterLabels}
@@ -827,9 +860,14 @@ export function LibraryClient({
             {pagedVideos.map((video) => {
               const selected = selectedVideoIds.includes(video.id);
               const durationSec = video.durationMs ? video.durationMs / 1000 : 0;
+              const isLongForm = isLongFormDuration(video.durationMs);
+              const isLandscape =
+                video.width != null && video.height != null && video.width > video.height;
               const over90s = durationSec > 90;
               const durationRatio = Math.min(100, Math.round((durationSec / 90) * 100));
-              const thumb = video.thumbnail9x16Path || video.thumbnail16x9Path;
+              const thumb = isLandscape
+                ? video.thumbnail16x9Path || video.thumbnail9x16Path
+                : video.thumbnail9x16Path || video.thumbnail16x9Path;
 
               return (
                 <article
@@ -902,20 +940,29 @@ export function LibraryClient({
                         )}
                       </div>
 
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-xs text-muted-foreground">
-                          <span className="font-medium">Reels limit (90s)</span>
-                          <span className="tabular-num font-bold text-foreground">
-                            {durationSec.toFixed(1)}s
+                      {isLongForm ? (
+                        <div className="flex items-center justify-between rounded-base border-2 border-border bg-background px-2.5 py-1.5 text-xs">
+                          <span className="font-bold text-foreground">Long-form video</span>
+                          <span className="tabular-num font-mono font-bold text-muted-foreground">
+                            YT + FB Video
                           </span>
                         </div>
-                        <div className="meter-track">
-                          <span
-                            className={over90s ? "meter-fill-warning" : "meter-fill-primary"}
-                            style={{ width: `${durationRatio}%` }}
-                          />
+                      ) : (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-xs text-muted-foreground">
+                            <span className="font-medium">Reels limit (90s)</span>
+                            <span className="tabular-num font-bold text-foreground">
+                              {durationSec.toFixed(1)}s
+                            </span>
+                          </div>
+                          <div className="meter-track">
+                            <span
+                              className={over90s ? "meter-fill-warning" : "meter-fill-primary"}
+                              style={{ width: `${durationRatio}%` }}
+                            />
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       <dl className="grid grid-cols-3 gap-2 border-t-2 border-border pt-2.5 text-xs">
                         <div className="min-w-0">
@@ -1136,11 +1183,16 @@ export function LibraryClient({
               <div className="rounded-base border-2 border-border bg-secondary-background overflow-hidden flex justify-center">
                 <video
                   controls
-                  poster={
-                    previewVideo.thumbnail9x16Path
-                      ? `/api/media/stream/${previewVideo.thumbnail9x16Path}`
-                      : undefined
-                  }
+                  poster={(() => {
+                    const isLand =
+                      previewVideo.width != null &&
+                      previewVideo.height != null &&
+                      previewVideo.width > previewVideo.height;
+                    const poster = isLand
+                      ? previewVideo.thumbnail16x9Path || previewVideo.thumbnail9x16Path
+                      : previewVideo.thumbnail9x16Path || previewVideo.thumbnail16x9Path;
+                    return poster ? `/api/media/stream/${poster}` : undefined;
+                  })()}
                   className="max-h-[64vh] w-auto"
                   src={`/api/media/stream/${previewVideo.storagePath}`}
                 />

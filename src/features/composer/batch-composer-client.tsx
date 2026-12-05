@@ -43,7 +43,7 @@ import {
   utcToJakartaLocalInput,
 } from "@/lib/time";
 import type { Platform } from "@/server/platforms/types";
-import { validateForPlatform } from "@/server/publishing/validation";
+import { isLongFormDuration, validateForPlatform } from "@/server/publishing/validation";
 
 type ComposerVideo = {
   id: string;
@@ -76,11 +76,13 @@ type VideoDraft = {
   tiktokCaption: string;
   tiktokPublishMode: "DIRECT_POST" | "INBOX_DRAFT";
   youtubeTags: string;
+  youtubePlaylistId: string;
   attributionText: string;
   pinnedComment: string;
   autoPostComment: boolean;
   facebookPostMode: "REELS" | "VIDEO";
   autoPostFbStory: boolean;
+  fbStoryStartOffsetSec: string;
   instagramShareToFeed: boolean;
   youtubeUploadCaptions: boolean;
   youtubeUploadThumbnail: boolean;
@@ -97,6 +99,7 @@ function buildInitialDraft(
   defaultTikTokMode: "DIRECT_POST" | "INBOX_DRAFT"
 ): VideoDraft {
   const over90s = video.durationMs != null && video.durationMs > 90_000;
+  const isLongForm = isLongFormDuration(video.durationMs);
   const defaultTitle =
     video.kit?.titleVariants[0] ||
     video.kit?.projectTitle ||
@@ -126,11 +129,13 @@ function buildInitialDraft(
       "Short video caption",
     tiktokPublishMode: defaultTikTokMode,
     youtubeTags: video.kit?.youtubeTags.join(", ") || "",
+    youtubePlaylistId: "",
     attributionText: video.kit?.attributionText || "",
     pinnedComment: video.kit?.pinnedComment || "",
     autoPostComment: Boolean(video.kit?.pinnedComment?.trim()),
     facebookPostMode: over90s ? "VIDEO" : "REELS",
-    autoPostFbStory: true,
+    autoPostFbStory: !isLongForm,
+    fbStoryStartOffsetSec: "0",
     instagramShareToFeed: true,
     youtubeUploadCaptions: Boolean(video.subtitlePath),
     youtubeUploadThumbnail: Boolean(video.thumbnail16x9Path || video.thumbnail9x16Path),
@@ -211,6 +216,8 @@ export function BatchComposerClient({
   const toggleSection = (id: SectionId) =>
     setOpenSections((prev) => ({ ...prev, [id]: !prev[id] }));
   const [completedExpanded, setCompletedExpanded] = useState(false);
+  const [ineligibleExpanded, setIneligibleExpanded] = useState(false);
+  const [formatFilter, setFormatFilter] = useState<"ALL" | "SHORT" | "LONG">("ALL");
   const [seasonFilter, setSeasonFilter] = useState<string>("ALL");
   const [videoSearch, setVideoSearch] = useState("");
   const [activeTabByVideo, setActiveTabByVideo] = useState<Record<string, string>>({});
@@ -268,7 +275,11 @@ export function BatchComposerClient({
       .filter((v): v is ComposerVideo => Boolean(v));
   }, [videos, videoOrder]);
 
-  const { ready: readyEntries, completed: completedEntries } = useMemo(
+  const {
+    ready: readyEntries,
+    completed: completedEntries,
+    ineligible: ineligibleEntries,
+  } = useMemo(
     () => partitionVideosByEligibility(orderedVideos, selectedPlatforms),
     [orderedVideos, selectedPlatforms]
   );
@@ -289,6 +300,8 @@ export function BatchComposerClient({
   const filteredReadyEntries = useMemo(() => {
     const q = videoSearch.trim().toLowerCase();
     return readyEntries.filter(({ video }) => {
+      if (formatFilter === "SHORT" && isLongFormDuration(video.durationMs)) return false;
+      if (formatFilter === "LONG" && !isLongFormDuration(video.durationMs)) return false;
       if (seasonFilter !== "ALL" && video.season !== seasonFilter) return false;
       if (!q) return true;
       const slug = (video.sourceProjectSlug ?? "").toLowerCase();
@@ -297,7 +310,7 @@ export function BatchComposerClient({
       const title = (video.kit?.titleVariants[0] ?? video.kit?.projectTitle ?? "").toLowerCase();
       return slug.includes(q) || season.includes(q) || name.includes(q) || title.includes(q);
     });
-  }, [readyEntries, seasonFilter, videoSearch]);
+  }, [readyEntries, formatFilter, seasonFilter, videoSearch]);
 
   function selectAllReady() {
     const ids = filteredReadyEntries.map((r) => r.video.id);
@@ -377,6 +390,7 @@ export function BatchComposerClient({
         video: entry.video,
         pendingPlatforms: entry.pendingPlatforms,
         skippedPlatforms: entry.skippedPlatforms,
+        deniedPlatforms: entry.deniedPlatforms,
         scheduledAtUtc: slotUtc,
       };
     });
@@ -406,6 +420,7 @@ export function BatchComposerClient({
         const { title, caption, hashtags } = resolvePlatformDraftCopy(d, video.kit, platform);
 
         const shouldAutoComment = d.autoPostComment && Boolean(d.pinnedComment.trim());
+        const fbStoryOffset = Math.max(0, Math.floor(Number(d.fbStoryStartOffsetSec) || 0));
         const platformOptions: Record<string, unknown> =
           platform === "YOUTUBE"
             ? {
@@ -413,6 +428,9 @@ export function BatchComposerClient({
                   .split(",")
                   .map((t) => t.trim())
                   .filter(Boolean),
+                ...(d.youtubePlaylistId.trim()
+                  ? { playlistId: d.youtubePlaylistId.trim() }
+                  : {}),
                 categoryId: defaultYoutubeCategoryId,
                 defaultLanguage: video.kit?.language ?? "id",
                 selfDeclaredMadeForKids: false,
@@ -426,7 +444,11 @@ export function BatchComposerClient({
                   autoPostComment: shouldAutoComment,
                   autoPostFbStory: d.autoPostFbStory,
                   ...(d.autoPostFbStory
-                    ? { fbStoryDelayMinutes: 5, fbStoryMaxDurationSec: 30 }
+                    ? {
+                        fbStoryDelayMinutes: 5,
+                        fbStoryMaxDurationSec: 30,
+                        ...(fbStoryOffset > 0 ? { fbStoryStartOffsetSec: fbStoryOffset } : {}),
+                      }
                     : {}),
                 }
               : platform === "INSTAGRAM"
@@ -579,6 +601,29 @@ export function BatchComposerClient({
                   </Button>
                 </div>
 
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { id: "ALL", label: "All" },
+                      { id: "SHORT", label: "Short" },
+                      { id: "LONG", label: "Long-form" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setFormatFilter(opt.id)}
+                      className={
+                        formatFilter === opt.id
+                          ? "h-7 rounded-base border-2 border-border bg-main px-2 text-[11px] font-bold text-main-foreground cursor-pointer"
+                          : "h-7 rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-muted-foreground hover:text-foreground cursor-pointer"
+                      }
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
                 {availableSeasons.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1">
                     <button
@@ -630,8 +675,9 @@ export function BatchComposerClient({
 
               {readyEntries.length === 0 ? (
               <p className="rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
-                All videos are already published on the selected channels. Select another target
-                channel below or import new projects in Library.
+                {ineligibleEntries.length > 0 && completedEntries.length === 0
+                  ? "Long-form videos (> 3m) are disabled for Instagram and TikTok. Select YouTube or Facebook below."
+                  : "All eligible videos are already published on the selected channels. Select another target channel below or import new projects in Library."}
               </p>
             ) : filteredReadyEntries.length === 0 ? (
               <p className="rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
@@ -686,6 +732,11 @@ export function BatchComposerClient({
                           <span className="tabular-num font-mono">
                             {formatDurationMs(v.durationMs)}
                           </span>
+                          {isLongFormDuration(v.durationMs) && (
+                            <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[10px] font-bold">
+                              Long-form
+                            </span>
+                          )}
                           {v.publishedPlatforms.length > 0 && (
                             <span className="pill-success rounded-base px-1.5 py-0.5 text-[11px] font-bold">
                               Done:{" "}
@@ -756,6 +807,46 @@ export function BatchComposerClient({
                           {video.publishedPlatforms
                             .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
                             .join(", ")}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+              )}
+
+              {/* Group 3: Ineligible on selected channels (e.g. long-form when only Instagram is selected) */}
+              {ineligibleEntries.length > 0 && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIneligibleExpanded((prev) => !prev)}
+                  aria-expanded={ineligibleExpanded}
+                  className="flex w-full cursor-pointer items-center justify-between rounded-base border-2 border-border bg-secondary-background px-2.5 py-1.5 text-xs font-bold text-foreground hover:bg-accent"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {ineligibleExpanded ? (
+                      <ChevronDown className="size-3.5" aria-hidden="true" />
+                    ) : (
+                      <ChevronRight className="size-3.5" aria-hidden="true" />
+                    )}
+                    <span>Not eligible ({ineligibleEntries.length})</span>
+                  </span>
+                  <AlertTriangle className="size-3.5 text-foreground" aria-hidden="true" />
+                </button>
+
+                {ineligibleExpanded && (
+                  <ul className="mt-1.5 space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                    {ineligibleEntries.map(({ video, deniedPlatforms }) => (
+                      <li
+                        key={video.id}
+                        className="flex items-center justify-between gap-2 rounded-base border-2 border-border bg-muted/60 px-2.5 py-1.5 text-xs"
+                      >
+                        <span className="truncate font-medium text-muted-foreground">
+                          {video.sourceProjectSlug ?? video.originalName}
+                        </span>
+                        <span className="pill-warning shrink-0 rounded-base px-1.5 py-0.5 font-sans text-[11px] font-bold">
+                          {deniedPlatforms.map((p) => PLATFORM_SHORT_LABEL[p] ?? p).join(", ")} denied
                         </span>
                       </li>
                     ))}
@@ -1028,14 +1119,18 @@ export function BatchComposerClient({
             <div className="neo-card flex flex-col items-center justify-center gap-3 p-12 text-center">
               <CheckCircle2 className="size-8 text-foreground" aria-hidden="true" />
               <h2 className="text-lg font-bold text-foreground">
-                {readyEntries.length === 0 && completedEntries.length > 0
-                  ? "All videos are already published on the selected channels"
-                  : "No videos selected"}
+                {readyEntries.length === 0 && ineligibleEntries.length > 0 && completedEntries.length === 0
+                  ? "No videos eligible for the selected channel"
+                  : readyEntries.length === 0 && completedEntries.length > 0
+                    ? "All videos are already published on the selected channels"
+                    : "No videos selected"}
               </h2>
               <p className="max-w-[48ch] text-xs text-muted-foreground">
-                {readyEntries.length === 0 && completedEntries.length > 0
-                  ? "Check another target channel on the left (such as Facebook or Instagram), expand Already published to review history, or import new videos from Library."
-                  : "Select at least one video in Ready to upload on the left to edit metadata and schedule."}
+                {readyEntries.length === 0 && ineligibleEntries.length > 0 && completedEntries.length === 0
+                  ? "Instagram and TikTok are disabled for long-form videos (> 3m). Check YouTube or Facebook on the left to schedule long-form videos."
+                  : readyEntries.length === 0 && completedEntries.length > 0
+                    ? "Check another target channel on the left (such as Facebook or Instagram), expand Already published to review history, or import new videos from Library."
+                    : "Select at least one video in Ready to upload on the left to edit metadata and schedule."}
               </p>
               <div className="pt-1">
                 <Button size="sm" nativeButton={false} render={<Link href="/library" />}>
@@ -1044,8 +1139,16 @@ export function BatchComposerClient({
               </div>
             </div>
           ) : (
-            computedSchedule.map(({ video, pendingPlatforms, skippedPlatforms, scheduledAtUtc }, idx) => {
+            computedSchedule.map(({ video, pendingPlatforms, skippedPlatforms, deniedPlatforms, scheduledAtUtc }, idx) => {
               const d = drafts[video.id];
+              const isLongForm = isLongFormDuration(video.durationMs);
+              const isLandscape =
+                video.width != null && video.height != null && video.width > video.height;
+              const thumbPath = isLandscape
+                ? video.thumbnail16x9Path || video.thumbnail9x16Path
+                : video.thumbnail9x16Path || video.thumbnail16x9Path;
+              const isLandscapeThumb =
+                isLandscape || (!video.thumbnail9x16Path && Boolean(video.thumbnail16x9Path));
               const hasConnectedTikTok = accounts.some((a) => a.platform === "TIKTOK");
               const issues = pendingPlatforms.flatMap((platform) => {
                 const { title, caption } = resolvePlatformDraftCopy(d, video.kit, platform);
@@ -1074,11 +1177,17 @@ export function BatchComposerClient({
                 <article key={video.id} className="neo-card overflow-hidden">
                   <div className="flex flex-wrap items-center justify-between gap-4 border-b-2 border-border bg-background px-5 py-4">
                     <div className="flex items-center gap-3.5 min-w-0">
-                      {video.thumbnail9x16Path && (
-                        <div className="media-frame h-14 w-9 shrink-0 rounded-base border-2 border-border">
+                      {thumbPath && (
+                        <div
+                          className={
+                            isLandscapeThumb
+                              ? "media-frame h-12 w-20 shrink-0 rounded-base border-2 border-border"
+                              : "media-frame h-14 w-9 shrink-0 rounded-base border-2 border-border"
+                          }
+                        >
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img
-                            src={`/api/media/stream/${video.thumbnail9x16Path}`}
+                            src={`/api/media/stream/${thumbPath}`}
                             alt=""
                             loading={idx === 0 ? "eager" : "lazy"}
                             fetchPriority={idx === 0 ? "high" : undefined}
@@ -1097,6 +1206,22 @@ export function BatchComposerClient({
                               : `${utcToJakartaLocalInput(scheduledAtUtc).replace("T", " ")} WIB`}
                           </span>
                           <span>Duration {formatDurationMs(video.durationMs)}</span>
+                          {isLongForm && (
+                            <span className="pill-neutral rounded-base px-2 py-0.5 text-[11px] font-bold">
+                              Long-form
+                            </span>
+                          )}
+                          {deniedPlatforms.length > 0 && (
+                            <span
+                              title="Instagram and TikTok are disabled for long-form videos over 3 minutes"
+                              className="pill-warning rounded-base px-2 py-0.5 text-[11px] font-bold"
+                            >
+                              Auto-skipping (long-form):{" "}
+                              {deniedPlatforms
+                                .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
+                                .join(", ")}
+                            </span>
+                          )}
                           {skippedPlatforms.length > 0 && (
                             <span className="pill-info rounded-base px-2 py-0.5 text-[11px] font-bold">
                               Auto-skipping published:{" "}
@@ -1146,15 +1271,41 @@ export function BatchComposerClient({
                   >
                     <TabsList className="flex flex-wrap h-auto">
                       <TabsTrigger value="youtube" className="text-xs cursor-pointer max-sm:min-h-9">
-                        YouTube Shorts
+                        {isLongForm ? "YouTube Video" : "YouTube Shorts"}
                       </TabsTrigger>
                       <TabsTrigger value="facebook" className="text-xs cursor-pointer max-sm:min-h-9">
                         Facebook
                       </TabsTrigger>
-                      <TabsTrigger value="instagram" className="text-xs cursor-pointer max-sm:min-h-9">
+                      <TabsTrigger
+                        value="instagram"
+                        disabled={isLongForm}
+                        title={
+                          isLongForm
+                            ? "Instagram is disabled for long-form videos (> 3m)"
+                            : undefined
+                        }
+                        className={
+                          isLongForm
+                            ? "text-xs opacity-45 cursor-not-allowed max-sm:min-h-9"
+                            : "text-xs cursor-pointer max-sm:min-h-9"
+                        }
+                      >
                         Instagram
                       </TabsTrigger>
-                      <TabsTrigger value="tiktok" className="text-xs cursor-pointer max-sm:min-h-9">
+                      <TabsTrigger
+                        value="tiktok"
+                        disabled={isLongForm}
+                        title={
+                          isLongForm
+                            ? "TikTok is disabled for long-form videos (> 3m)"
+                            : undefined
+                        }
+                        className={
+                          isLongForm
+                            ? "text-xs opacity-45 cursor-not-allowed max-sm:min-h-9"
+                            : "text-xs cursor-pointer max-sm:min-h-9"
+                        }
+                      >
                         TikTok
                       </TabsTrigger>
                       <TabsTrigger value="options" className="text-xs cursor-pointer max-sm:min-h-9">
@@ -1220,7 +1371,7 @@ export function BatchComposerClient({
 
                       <div className="space-y-1.5">
                         <Label htmlFor={`yt-desc-${video.id}`} className="text-xs font-bold">
-                          YouTube Shorts description
+                          {isLongForm ? "YouTube video description" : "YouTube Shorts description"}
                         </Label>
                         <Textarea
                           id={`yt-desc-${video.id}`}
@@ -1231,17 +1382,32 @@ export function BatchComposerClient({
                           }
                         />
                       </div>
-                      <div className="space-y-1.5">
-                        <Label htmlFor={`yt-tags-${video.id}`} className="text-xs font-bold">
-                          YouTube Studio tags (comma-separated)
-                        </Label>
-                        <Input
-                          id={`yt-tags-${video.id}`}
-                          value={d.youtubeTags}
-                          onChange={(e) =>
-                            updateDraft(video.id, { youtubeTags: e.target.value })
-                          }
-                        />
+                      <div className="grid gap-4 xl:grid-cols-2">
+                        <div className="min-w-0 space-y-1.5">
+                          <Label htmlFor={`yt-tags-${video.id}`} className="text-xs font-bold">
+                            YouTube Studio tags (comma-separated)
+                          </Label>
+                          <Input
+                            id={`yt-tags-${video.id}`}
+                            value={d.youtubeTags}
+                            onChange={(e) =>
+                              updateDraft(video.id, { youtubeTags: e.target.value })
+                            }
+                          />
+                        </div>
+                        <div className="min-w-0 space-y-1.5">
+                          <Label htmlFor={`yt-playlist-${video.id}`} className="text-xs font-bold">
+                            YouTube playlist ID or URL (optional)
+                          </Label>
+                          <Input
+                            id={`yt-playlist-${video.id}`}
+                            placeholder="PL... or https://youtube.com/playlist?list=..."
+                            value={d.youtubePlaylistId}
+                            onChange={(e) =>
+                              updateDraft(video.id, { youtubePlaylistId: e.target.value })
+                            }
+                          />
+                        </div>
                       </div>
                     </TabsContent>
 
@@ -1327,24 +1493,53 @@ export function BatchComposerClient({
                         />
                       </div>
 
-                      <label className="flex cursor-pointer items-start gap-2.5 rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs">
-                        <Checkbox
-                          checked={d.autoPostFbStory}
-                          onCheckedChange={(checked) =>
-                            updateDraft(video.id, { autoPostFbStory: Boolean(checked) })
-                          }
-                          className="mt-0.5"
-                        />
-                        <span className="space-y-0.5">
-                          <strong className="block font-bold text-foreground">
-                            Auto-post 30s teaser to Facebook Story (+5m after live)
-                          </strong>
-                          <span className="block text-muted-foreground">
-                            Publishes a 30s video Story to your Facebook Page 5 minutes after this
-                            post goes live (auto-trimmed with fade-out for videos over 30s).
+                      <div className="space-y-2 rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs">
+                        <label className="flex cursor-pointer items-start gap-2.5">
+                          <Checkbox
+                            checked={d.autoPostFbStory}
+                            onCheckedChange={(checked) =>
+                              updateDraft(video.id, { autoPostFbStory: Boolean(checked) })
+                            }
+                            className="mt-0.5"
+                          />
+                          <span className="space-y-0.5">
+                            <strong className="block font-bold text-foreground">
+                              Auto-post 30s teaser to Facebook Story (+5m after live)
+                            </strong>
+                            <span className="block text-muted-foreground">
+                              Publishes a 30s vertical 9:16 teaser to your Facebook Page 5 minutes
+                              after this post goes live (auto-trimmed with fade-out; landscape
+                              videos get a blurred 9:16 background).
+                            </span>
                           </span>
-                        </span>
-                      </label>
+                        </label>
+                        {d.autoPostFbStory &&
+                          video.durationMs != null &&
+                          video.durationMs > 30_000 && (
+                            <div className="flex flex-wrap items-center gap-2 pl-6 pt-1">
+                              <Label
+                                htmlFor={`fb-story-offset-${video.id}`}
+                                className="text-[11px] font-bold text-foreground"
+                              >
+                                Start offset (sec)
+                              </Label>
+                              <Input
+                                id={`fb-story-offset-${video.id}`}
+                                type="number"
+                                min={0}
+                                max={Math.max(0, Math.floor(video.durationMs / 1000) - 5)}
+                                value={d.fbStoryStartOffsetSec}
+                                onChange={(e) =>
+                                  updateDraft(video.id, { fbStoryStartOffsetSec: e.target.value })
+                                }
+                                className="h-7 w-24 text-xs"
+                              />
+                              <span className="text-[11px] text-muted-foreground">
+                                Skip intro seconds before cutting the 30s teaser.
+                              </span>
+                            </div>
+                          )}
+                      </div>
                     </TabsContent>
 
                     <TabsContent value="instagram" className="space-y-4 pt-3">
@@ -1525,7 +1720,9 @@ export function BatchComposerClient({
                       <div className="space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <Label htmlFor={`pinned-${video.id}`} className="text-xs font-bold">
-                            First comment (YouTube, Facebook, Instagram)
+                            {isLongForm
+                              ? "First comment (YouTube, Facebook)"
+                              : "First comment (YouTube, Facebook, Instagram)"}
                           </Label>
                           <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-foreground">
                             <Checkbox
