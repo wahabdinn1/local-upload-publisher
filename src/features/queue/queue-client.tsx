@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { PlatformBadge } from "@/components/platform-badge";
 import { PublishStatusBadge } from "@/components/publish-status-badge";
+import type { KitMetadataDraft } from "@/features/history/metadata-sync";
 import { RemoteMetadataButton } from "@/features/history/remote-metadata-button";
 import {
   AlertDialog,
@@ -58,6 +59,7 @@ type QueueJob = {
   accountId: string | null;
   status: string;
   title: string | null;
+  displayTitle?: string;
   caption: string;
   attributionText: string | null;
   pinnedComment: string | null;
@@ -68,6 +70,8 @@ type QueueJob = {
   publishedUrl: string | null;
   remotePostId?: string | null;
   platformOptionsJson?: string;
+  selectedThumbnailPath?: string | null;
+  kitDraft?: KitMetadataDraft | null;
   video: {
     id: string;
     sourceProjectSlug: string | null;
@@ -76,6 +80,8 @@ type QueueJob = {
     thumbnail9x16Path: string | null;
     thumbnail16x9Path?: string | null;
     durationMs?: number | null;
+    width?: number | null;
+    height?: number | null;
     sizeBytes: number;
   };
 };
@@ -172,7 +178,7 @@ function getJobProgressInfo(
       };
     case "FAILED":
       return {
-        value: 100,
+        value: 0,
         label: `Failed after ${job.attemptCount} ${job.attemptCount === 1 ? "attempt" : "attempts"}`,
         detailParts: ["Fix issue or click Retry"],
       };
@@ -187,11 +193,13 @@ function getJobProgressInfo(
 
 export function QueueClient({
   initialJobs,
+  initialFilter = "ALL",
   initialWorkerOnline,
   initialUploadProgress,
   initialLastUploadBytesPerSec,
 }: {
   initialJobs: QueueJob[];
+  initialFilter?: string;
   initialWorkerOnline: boolean;
   initialUploadProgress: UploadProgressSnapshot | null;
   initialLastUploadBytesPerSec: number | null;
@@ -205,9 +213,17 @@ export function QueueClient({
   const [lastUploadBytesPerSec, setLastUploadBytesPerSec] = useState<number | null>(
     initialLastUploadBytesPerSec
   );
-  const [filter, setFilter] = useState<string>("ALL");
+  const [filter, setFilter] = useState<string>(initialFilter);
+  const [prevInitialFilter, setPrevInitialFilter] = useState<string>(initialFilter);
+  if (initialFilter !== prevInitialFilter) {
+    setPrevInitialFilter(initialFilter);
+    setFilter(initialFilter);
+  }
   const [completeJob, setCompleteJob] = useState<QueueJob | null>(null);
+  const [markingPublished, setMarkingPublished] = useState(false);
   const [cancelTarget, setCancelTarget] = useState<QueueJob | null>(null);
+  const [cancelling, setCancelling] = useState(false);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
   const [rescheduleTarget, setRescheduleTarget] = useState<QueueJob | null>(null);
   const [rescheduleWib, setRescheduleWib] = useState("");
   const [savingReschedule, setSavingReschedule] = useState(false);
@@ -250,7 +266,10 @@ export function QueueClient({
         )
       );
       toast.success(`Requeued ${data.count ?? 0} job${data.count === 1 ? "" : "s"}.`);
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
+    } catch {
+      toast.error("Network error while retrying failed jobs.");
     } finally {
       setRetryingAll(false);
     }
@@ -318,6 +337,8 @@ export function QueueClient({
       toast.success("Job details updated.");
       setEditTarget(null);
       router.refresh();
+    } catch {
+      toast.error("Network error while updating job.");
     } finally {
       setSavingEdit(false);
     }
@@ -352,7 +373,10 @@ export function QueueClient({
           ? `Synced ${data.checked} videos, ${data.updatedToPublished} moved to Published.`
           : `Checked ${data.checked ?? 0} scheduled videos. All statuses up to date.`
       );
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
+    } catch {
+      toast.error("Network error while syncing status.");
     } finally {
       setSyncingStatus(false);
     }
@@ -362,12 +386,13 @@ export function QueueClient({
     (j) => j.status === "PROCESSING" || j.status === "READY" || j.status === "RETRY_WAIT"
   );
 
-  // Live poll worker progress & upload throughput
+  // Live poll worker progress & upload throughput (pauses when tab is hidden)
   useEffect(() => {
     const intervalMs = hasActiveTransfer ? 1500 : 6000;
     let cancelled = false;
 
     async function poll() {
+      if (document.visibilityState !== "visible") return;
       try {
         const res = await fetch("/api/queue/progress", { cache: "no-store" });
         if (!res.ok || cancelled) return;
@@ -387,10 +412,18 @@ export function QueueClient({
       }
     }
 
+    function handleVisibility() {
+      if (document.visibilityState === "visible") {
+        void poll();
+      }
+    }
+
     const timer = window.setInterval(poll, intervalMs);
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [hasActiveTransfer]);
 
@@ -400,24 +433,29 @@ export function QueueClient({
       return (
         job.status === "READY" ||
         job.status === "PROCESSING" ||
-        job.status === "RETRY_WAIT" ||
-        job.status === "PLATFORM_SCHEDULED"
+        job.status === "RETRY_WAIT"
       );
+    }
+    if (f === "SCHEDULED") {
+      return job.status === "SCHEDULED" || job.status === "PLATFORM_SCHEDULED";
     }
     return job.status === f;
   }
 
   const filtered = jobs.filter((j) => matchesFilter(j, filter));
 
+  const nonFailedJobs = jobs.filter((j) => j.status !== "FAILED");
   const overallPercent =
-    jobs.length === 0
+    nonFailedJobs.length === 0
       ? 0
       : Math.round(
-          jobs.reduce((acc, j) => acc + getJobProgressInfo(j, uploadProgress).value, 0) /
-            jobs.length
+          nonFailedJobs.reduce(
+            (acc, j) => acc + getJobProgressInfo(j, uploadProgress).value,
+            0
+          ) / nonFailedJobs.length
         );
   const activeJobCount = jobs.filter(
-    (j) => j.status === "READY" || j.status === "PROCESSING"
+    (j) => j.status === "READY" || j.status === "PROCESSING" || j.status === "RETRY_WAIT"
   ).length;
   const scheduledPlatformCount = jobs.filter(
     (j) => j.status === "PLATFORM_SCHEDULED"
@@ -427,25 +465,38 @@ export function QueueClient({
   ).length;
 
   async function copyText(text: string, label: string) {
-    await navigator.clipboard.writeText(text);
-    toast.success(`${label} copied to clipboard.`);
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success(`${label} copied to clipboard.`);
+    } catch {
+      toast.error(`Could not copy ${label.toLowerCase()} to clipboard.`);
+    }
   }
 
   async function confirmCancel() {
-    if (!cancelTarget) return;
-    const res = await fetch(`/api/jobs/${cancelTarget.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: "CANCELLED" }),
-    });
-    if (!res.ok) {
-      toast.error("Failed to cancel job.");
-      return;
+    if (!cancelTarget || cancelling) return;
+    setCancelling(true);
+    try {
+      const res = await fetch(`/api/jobs/${cancelTarget.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "CANCELLED" }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        toast.error(data.error ?? "Failed to cancel job.");
+        return;
+      }
+      setJobs((prev) => prev.filter((j) => j.id !== cancelTarget.id));
+      setCancelTarget(null);
+      toast.success("Publish job cancelled.");
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
+      router.refresh();
+    } catch {
+      toast.error("Network error while cancelling job.");
+    } finally {
+      setCancelling(false);
     }
-    setJobs((prev) => prev.filter((j) => j.id !== cancelTarget.id));
-    setCancelTarget(null);
-    toast.success("Publish job cancelled.");
-    router.refresh();
   }
 
   async function handlePublishNow(job: QueueJob) {
@@ -479,7 +530,10 @@ export function QueueClient({
         );
       }
       toast.success(data.message ?? "Queued for immediate publish.");
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
+    } catch {
+      toast.error("Network error while triggering immediate publish.");
     } finally {
       setPublishingNowId(null);
     }
@@ -507,8 +561,9 @@ export function QueueClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scheduledAtUtc: nextUtc.toISOString() }),
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        toast.error("Failed to reschedule job.");
+        toast.error(data.error ?? "Failed to reschedule job.");
         return;
       }
       setJobs((prev) =>
@@ -521,51 +576,74 @@ export function QueueClient({
       setRescheduleTarget(null);
       toast.success("Updated scheduled publish time.");
       router.refresh();
+    } catch {
+      toast.error("Network error while rescheduling job.");
     } finally {
       setSavingReschedule(false);
     }
   }
 
   async function handleRetry(id: string) {
-    const res = await fetch(`/api/jobs/${id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: "SCHEDULED" }),
-    });
-    if (!res.ok) {
-      toast.error("Failed to requeue job.");
-      return;
+    if (retryingJobId) return;
+    setRetryingJobId(id);
+    try {
+      const res = await fetch(`/api/jobs/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "SCHEDULED" }),
+      });
+      const data = (await res.json().catch(() => null)) as {
+        job?: { status: string };
+        error?: string;
+      } | null;
+      if (!res.ok) {
+        toast.error(data?.error ?? "Failed to requeue job.");
+        return;
+      }
+      const nextStatus = data?.job?.status ?? "SCHEDULED";
+      setJobs((prev) =>
+        prev.map((j) =>
+          j.id === id ? { ...j, status: nextStatus, lastErrorMessage: null } : j
+        )
+      );
+      toast.success("Job requeued.");
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
+      router.refresh();
+    } catch {
+      toast.error("Network error while retrying job.");
+    } finally {
+      setRetryingJobId(null);
     }
-    const data = (await res.json().catch(() => null)) as { job?: { status: string } } | null;
-    const nextStatus = data?.job?.status ?? "SCHEDULED";
-    setJobs((prev) =>
-      prev.map((j) =>
-        j.id === id ? { ...j, status: nextStatus, lastErrorMessage: null } : j
-      )
-    );
-    toast.success("Job requeued.");
-    router.refresh();
   }
 
   async function handleMarkPublished() {
-    if (!completeJob) return;
-    const res = await fetch(`/api/jobs/${completeJob.id}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        status: "PUBLISHED",
-        publishedUrl: publishedUrl.trim() ? publishedUrl.trim() : null,
-      }),
-    });
-    if (!res.ok) {
-      toast.error("Invalid URL or failed to update job.");
-      return;
+    if (!completeJob || markingPublished) return;
+    setMarkingPublished(true);
+    try {
+      const res = await fetch(`/api/jobs/${completeJob.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "PUBLISHED",
+          publishedUrl: publishedUrl.trim() ? publishedUrl.trim() : null,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        toast.error(data.error ?? "Invalid URL or failed to update job.");
+        return;
+      }
+      setJobs((prev) => prev.filter((j) => j.id !== completeJob.id));
+      setCompleteJob(null);
+      setPublishedUrl("");
+      toast.success("Job marked as published.");
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
+      router.refresh();
+    } catch {
+      toast.error("Network error while updating job.");
+    } finally {
+      setMarkingPublished(false);
     }
-    setJobs((prev) => prev.filter((j) => j.id !== completeJob.id));
-    setCompleteJob(null);
-    setPublishedUrl("");
-    toast.success("Job marked as published.");
-    router.refresh();
   }
 
   return (
@@ -721,12 +799,22 @@ export function QueueClient({
               ? "Select imported videos and schedule them across YouTube, Facebook, Instagram, and TikTok."
               : "Switch back to All to inspect your other queued jobs."}
           </p>
-          <div className="pt-1">
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             {jobs.length === 0 ? (
-              <Button size="sm" nativeButton={false} render={<Link href="/compose" />}>
-                <Send className="size-3.5" aria-hidden="true" />
-                <span>Open batch compose</span>
-              </Button>
+              <>
+                <Button size="sm" nativeButton={false} render={<Link href="/compose" />}>
+                  <Send className="size-3.5" aria-hidden="true" />
+                  <span>Open batch compose</span>
+                </Button>
+                <Button
+                  size="sm"
+                  variant="neutral"
+                  nativeButton={false}
+                  render={<Link href="/history" />}
+                >
+                  View history
+                </Button>
+              </>
             ) : (
               <Button
                 type="button"
@@ -747,16 +835,42 @@ export function QueueClient({
               ? `${job.caption}\n\n${job.attributionText}`
               : job.caption;
             const prog = getJobProgressInfo(job, uploadProgress);
+            const isLandscape =
+              job.video.width != null &&
+              job.video.height != null &&
+              job.video.width > job.video.height;
+            const thumbPath = isLandscape
+              ? job.selectedThumbnailPath ||
+                job.video.thumbnail16x9Path ||
+                job.video.thumbnail9x16Path
+              : job.video.thumbnail9x16Path ||
+                job.selectedThumbnailPath ||
+                job.video.thumbnail16x9Path;
+            let parsedOpts: Record<string, unknown> = {};
+            try {
+              parsedOpts = job.platformOptionsJson
+                ? (JSON.parse(job.platformOptionsJson) as Record<string, unknown>)
+                : {};
+            } catch {
+              parsedOpts = {};
+            }
+            const isTikTokDirect = job.platform === "TIKTOK" && parsedOpts.mode === "DIRECT_POST";
 
             return (
               <div key={job.id} className="row-interactive p-5 space-y-3.5">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="flex items-start gap-3.5 min-w-0 flex-1">
-                    {(job.video.thumbnail9x16Path || job.video.thumbnail16x9Path) && (
-                      <div className="media-frame h-16 w-10 shrink-0 rounded-base border-2 border-border">
+                    {thumbPath && (
+                      <div
+                        className={
+                          isLandscape
+                            ? "media-frame h-12 w-20 shrink-0 rounded-base border-2 border-border"
+                            : "media-frame h-16 w-10 shrink-0 rounded-base border-2 border-border"
+                        }
+                      >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
-                          src={`/api/media/stream/${job.video.thumbnail9x16Path || job.video.thumbnail16x9Path}`}
+                          src={`/api/media/stream/${thumbPath}`}
                           alt=""
                           loading={idx === 0 ? "eager" : "lazy"}
                           fetchPriority={idx === 0 ? "high" : undefined}
@@ -773,9 +887,15 @@ export function QueueClient({
                         </span>
                       </div>
                       <h2 className="text-sm font-bold text-foreground">
-                        {job.title ||
-                          job.video.sourceProjectSlug ||
-                          job.video.originalName}
+                        <Link
+                          href={`/analytics/${job.video.id}`}
+                          className="underline-offset-4 hover:underline"
+                        >
+                          {job.displayTitle ||
+                            job.title ||
+                            job.video.sourceProjectSlug ||
+                            job.video.originalName}
+                        </Link>
                       </h2>
                       <p className="line-clamp-2 text-xs text-muted-foreground whitespace-pre-line max-w-[65ch]">
                         {job.caption}
@@ -867,7 +987,7 @@ export function QueueClient({
                           <span>
                             {publishingNowId === job.id
                               ? "Starting…"
-                              : job.platform === "TIKTOK"
+                              : job.platform === "TIKTOK" && !isTikTokDirect
                                 ? "Send to Inbox"
                                 : "Publish now"}
                           </span>
@@ -891,34 +1011,55 @@ export function QueueClient({
                         <RemoteMetadataButton
                           jobId={job.id}
                           platform={job.platform}
-                          initialTitle={job.title}
+                          initialTitle={job.title ?? job.displayTitle ?? null}
                           initialCaption={job.caption}
-                          initialTags={(() => {
-                            if (job.platform !== "YOUTUBE" || !job.platformOptionsJson) return [];
-                            try {
-                              const parsed = JSON.parse(job.platformOptionsJson) as {
-                                tags?: unknown;
-                              };
-                              return Array.isArray(parsed.tags)
-                                ? parsed.tags.filter(
-                                    (t): t is string => typeof t === "string" && t.trim().length > 0
-                                  )
-                                : [];
-                            } catch {
-                              return [];
-                            }
-                          })()}
+                          initialTags={
+                            job.platform === "YOUTUBE" && Array.isArray(parsedOpts.tags)
+                              ? parsedOpts.tags.filter(
+                                  (t): t is string => typeof t === "string" && t.trim().length > 0
+                                )
+                              : []
+                          }
+                          initialThumbnailPath={job.selectedThumbnailPath ?? null}
+                          kitDraft={job.kitDraft ?? null}
                           hasLocalThumbnail={Boolean(
-                            job.video.thumbnail16x9Path || job.video.thumbnail9x16Path
+                            job.selectedThumbnailPath ||
+                              job.video.thumbnail16x9Path ||
+                              job.video.thumbnail9x16Path
                           )}
                           buttonLabel="Edit live"
                           onUpdated={(next) => {
                             setJobs((prev) =>
-                              prev.map((j) =>
-                                j.id === job.id
-                                  ? { ...j, title: next.title, caption: next.caption }
-                                  : j
-                              )
+                              prev.map((j) => {
+                                if (j.id !== job.id) return j;
+                                let mergedOpts = j.platformOptionsJson;
+                                if (next.tags !== undefined || next.thumbnailPath) {
+                                  try {
+                                    const current = j.platformOptionsJson
+                                      ? (JSON.parse(j.platformOptionsJson) as Record<string, unknown>)
+                                      : {};
+                                    mergedOpts = JSON.stringify({
+                                      ...current,
+                                      ...(next.tags !== undefined ? { tags: next.tags } : {}),
+                                      ...(next.thumbnailPath
+                                        ? { thumbnailPath: next.thumbnailPath }
+                                        : {}),
+                                    });
+                                  } catch {
+                                    // keep existing options JSON on parse error
+                                  }
+                                }
+                                return {
+                                  ...j,
+                                  title: next.title,
+                                  displayTitle: next.title || j.displayTitle,
+                                  caption: next.caption,
+                                  platformOptionsJson: mergedOpts,
+                                  ...(next.thumbnailPath
+                                    ? { selectedThumbnailPath: next.thumbnailPath }
+                                    : {}),
+                                };
+                              })
                             );
                           }}
                         />
@@ -978,11 +1119,18 @@ export function QueueClient({
                       <Button
                         size="xs"
                         variant="neutral"
+                        disabled={retryingJobId === job.id}
                         onClick={() => handleRetry(job.id)}
                         className="cursor-pointer font-bold"
                       >
                         <RotateCcw className="size-3.5" aria-hidden="true" />
-                        <span>{job.status === "RETRY_WAIT" ? "Retry now" : "Retry"}</span>
+                        <span>
+                          {retryingJobId === job.id
+                            ? "Retrying…"
+                            : job.status === "RETRY_WAIT"
+                              ? "Retry now"
+                              : "Retry"}
+                        </span>
                       </Button>
                     )}
 
@@ -990,6 +1138,12 @@ export function QueueClient({
                       type="button"
                       size="icon-xs"
                       variant="neutral"
+                      disabled={job.status === "PROCESSING"}
+                      title={
+                        job.status === "PROCESSING"
+                          ? "Cannot cancel while upload is in progress"
+                          : "Cancel job"
+                      }
                       onClick={() => setCancelTarget(job)}
                       aria-label="Cancel job"
                       className="cursor-pointer"
@@ -1125,24 +1279,52 @@ export function QueueClient({
           <div className="space-y-3 py-2">
             {(editTarget?.platform === "YOUTUBE" || editTarget?.platform === "FACEBOOK") && (
               <div className="space-y-1.5">
-                <Label htmlFor="edit-job-title" className="text-xs font-bold">
-                  Title
-                </Label>
+                <div className="flex items-baseline justify-between">
+                  <Label htmlFor="edit-job-title" className="text-xs font-bold">
+                    Title
+                  </Label>
+                  <span
+                    className={
+                      editTitle.length > (editTarget.platform === "YOUTUBE" ? 100 : 255)
+                        ? "tabular-num font-mono text-xs font-bold text-destructive"
+                        : "tabular-num font-mono text-xs text-muted-foreground"
+                    }
+                  >
+                    {editTitle.length} / {editTarget.platform === "YOUTUBE" ? 100 : 255}
+                  </span>
+                </div>
                 <Input
                   id="edit-job-title"
                   value={editTitle}
+                  aria-invalid={
+                    editTitle.length > (editTarget.platform === "YOUTUBE" ? 100 : 255)
+                  }
                   onChange={(e) => setEditTitle(e.target.value)}
                 />
               </div>
             )}
             <div className="space-y-1.5">
-              <Label htmlFor="edit-job-caption" className="text-xs font-bold">
-                Caption / Description
-              </Label>
+              <div className="flex items-baseline justify-between">
+                <Label htmlFor="edit-job-caption" className="text-xs font-bold">
+                  Caption / Description
+                </Label>
+                <span
+                  className={
+                    editCaption.length > (editTarget?.platform === "YOUTUBE" ? 5000 : 2200)
+                      ? "tabular-num font-mono text-xs font-bold text-destructive"
+                      : "tabular-num font-mono text-xs text-muted-foreground"
+                  }
+                >
+                  {editCaption.length} / {editTarget?.platform === "YOUTUBE" ? 5000 : 2200}
+                </span>
+              </div>
               <Textarea
                 id="edit-job-caption"
                 rows={4}
                 value={editCaption}
+                aria-invalid={
+                  editCaption.length > (editTarget?.platform === "YOUTUBE" ? 5000 : 2200)
+                }
                 onChange={(e) => setEditCaption(e.target.value)}
               />
             </div>

@@ -12,6 +12,7 @@ import {
   Link2,
   RefreshCw,
   Unplug,
+  X,
 } from "lucide-react";
 import { PlatformBadge } from "@/components/platform-badge";
 import {
@@ -43,6 +44,7 @@ export type AccountSummary = {
   status: string;
   scopes: string;
   expiresAt: string | null;
+  hasRefreshToken?: boolean;
   customUrl: string | null;
   canSetCustomThumbnails: boolean;
   canCreateContent?: boolean;
@@ -72,10 +74,12 @@ const PLATFORM_FILTERS = [
 export function AccountsClient({
   initialAccounts,
   providers,
+  initialNowIso,
   callbackStatus,
 }: {
   initialAccounts: AccountSummary[];
   providers: ProviderSpec[];
+  initialNowIso?: string;
   callbackStatus: {
     connected?: string;
     channel?: string;
@@ -84,6 +88,7 @@ export function AccountsClient({
 }) {
   const router = useRouter();
   const [disconnectedIds, setDisconnectedIds] = useState<string[]>([]);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
   const [platformFilter, setPlatformFilter] = useState<string>("ALL");
   const [includeCaptionsScope, setIncludeCaptionsScope] = useState(true);
   const [includeMetaBusinessScope, setIncludeMetaBusinessScope] = useState(true);
@@ -127,7 +132,39 @@ export function AccountsClient({
     return map;
   });
 
-  const activeBanner = liveBanner ?? callbackStatus;
+  const activeBanner = bannerDismissed ? {} : (liveBanner ?? callbackStatus);
+
+  function dismissBanner() {
+    setBannerDismissed(true);
+    setLiveBanner(null);
+    if (callbackStatus.connected || callbackStatus.channel || callbackStatus.error) {
+      router.replace("/accounts");
+    }
+  }
+
+  const [fallbackNowMs] = useState<number>(() => Date.now());
+  const nowMs = initialNowIso ? Date.parse(initialNowIso) : fallbackNowMs;
+
+  function isAccountExpired(acc: AccountSummary): boolean {
+    if (!acc.expiresAt || acc.hasRefreshToken) return false;
+    const exp = Date.parse(acc.expiresAt);
+    return Number.isFinite(exp) && exp <= nowMs;
+  }
+
+  function accountNeedsReauth(acc: AccountSummary): boolean {
+    return acc.status !== "CONNECTED" || isAccountExpired(acc);
+  }
+
+  function formatShortExpiry(iso: string): string {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "";
+    return new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Jakarta",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    }).format(d);
+  }
 
   const filteredAccounts = useMemo(
     () =>
@@ -164,6 +201,7 @@ export function AccountsClient({
       setConnectingProvider(null);
 
       if (data.ok) {
+        setBannerDismissed(false);
         setLiveBanner({ connected: data.platform, channel: data.channel });
         toast.success(
           data.platform === "meta"
@@ -178,6 +216,7 @@ export function AccountsClient({
                 ? `Connected YouTube channel "${data.channel}".`
                 : "YouTube channel connected."
         );
+        window.dispatchEvent(new Event("hubz:notifications-refresh"));
         router.refresh();
       } else {
         const msg =
@@ -187,6 +226,7 @@ export function AccountsClient({
             : data.platform === "tiktok"
               ? "Failed to connect TikTok account."
               : "Failed to connect YouTube channel.");
+        setBannerDismissed(false);
         setLiveBanner({ error: msg });
         toast.error(msg);
       }
@@ -201,8 +241,12 @@ export function AccountsClient({
     };
   }, [router]);
 
-  function openOAuthPopup(provider: "youtube" | "meta" | "tiktok") {
-    const metaQuery = `business=${includeMetaBusinessScope ? "1" : "0"}&insights=${includeMetaInsightsScope ? "1" : "0"}&comments=${includeMetaCommentsScope ? "1" : "0"}`;
+  function openOAuthPopup(
+    provider: "youtube" | "meta" | "tiktok",
+    overrides?: { metaInsights?: boolean }
+  ) {
+    const metaInsights = overrides?.metaInsights ?? includeMetaInsightsScope;
+    const metaQuery = `business=${includeMetaBusinessScope ? "1" : "0"}&insights=${metaInsights ? "1" : "0"}&comments=${includeMetaCommentsScope ? "1" : "0"}`;
     const tiktokQuery = `publish=${includeTikTokPublishScope ? "1" : "0"}&profile=${includeTikTokProfileStatsScopes ? "1" : "0"}&videoList=${includeTikTokVideoListScope ? "1" : "0"}`;
     const popupUrl =
       provider === "youtube"
@@ -258,8 +302,12 @@ export function AccountsClient({
   }
 
   async function copyUri(uri: string) {
-    await navigator.clipboard.writeText(uri);
-    toast.success("Redirect URI copied to clipboard.");
+    try {
+      await navigator.clipboard.writeText(uri);
+      toast.success("Redirect URI copied to clipboard.");
+    } catch {
+      toast.error("Could not copy Redirect URI to clipboard.");
+    }
   }
 
   async function confirmDisconnect() {
@@ -269,14 +317,18 @@ export function AccountsClient({
       const res = await fetch(`/api/accounts/${disconnectTarget.id}`, {
         method: "DELETE",
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        toast.error("Failed to disconnect account.");
+        toast.error(data.error ?? "Failed to disconnect account.");
         return;
       }
       setDisconnectedIds((prev) => [...prev, disconnectTarget.id]);
       toast.success(`Disconnected ${disconnectTarget.displayName}.`);
       setDisconnectTarget(null);
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
+    } catch {
+      toast.error("Network error while disconnecting account.");
     } finally {
       setDisconnecting(false);
     }
@@ -335,51 +387,92 @@ export function AccountsClient({
       {activeBanner.connected === "youtube" && (
         <div
           role="status"
-          className="pill-success flex items-center gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
+          className="pill-success flex items-center justify-between gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
         >
-          <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
-          <span>
-            YouTube channel{" "}
-            {activeBanner.channel ? `"${activeBanner.channel}" ` : ""}
-            connected and encrypted in SQLite. Ready for native publishAt scheduling.
-          </span>
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
+            <span>
+              YouTube channel{" "}
+              {activeBanner.channel ? `"${activeBanner.channel}" ` : ""}
+              connected and encrypted in SQLite. Ready for native publishAt scheduling.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissBanner}
+            aria-label="Dismiss status message"
+            className="shrink-0 cursor-pointer rounded-base p-1 hover:opacity-75"
+          >
+            <X className="size-4" aria-hidden="true" />
+          </button>
         </div>
       )}
 
       {activeBanner.connected === "meta" && (
         <div
           role="status"
-          className="pill-success flex items-center gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
+          className="pill-success flex items-center justify-between gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
         >
-          <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
-          <span>
-            Meta connected ({activeBanner.channel || "Facebook & Instagram"}). Page tokens are
-            encrypted in SQLite and ready for Facebook Reels, Page Video, and Instagram Reels.
-          </span>
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
+            <span>
+              Meta connected ({activeBanner.channel || "Facebook & Instagram"}). Page tokens are
+              encrypted in SQLite and ready for Facebook Reels, Page Video, and Instagram Reels.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissBanner}
+            aria-label="Dismiss status message"
+            className="shrink-0 cursor-pointer rounded-base p-1 hover:opacity-75"
+          >
+            <X className="size-4" aria-hidden="true" />
+          </button>
         </div>
       )}
 
       {activeBanner.connected === "tiktok" && (
         <div
           role="status"
-          className="pill-success flex items-center gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
+          className="pill-success flex items-center justify-between gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
         >
-          <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
-          <span>
-            TikTok account{" "}
-            {activeBanner.channel ? `"${activeBanner.channel}" ` : ""}
-            connected and encrypted in SQLite. Ready for Inbox Draft uploads (video.upload).
-          </span>
+          <div className="flex items-center gap-2.5">
+            <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
+            <span>
+              TikTok account{" "}
+              {activeBanner.channel ? `"${activeBanner.channel}" ` : ""}
+              connected and encrypted in SQLite. Ready for Direct Post (video.publish), Inbox Drafts
+              (video.upload), and Analytics sync (video.list).
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissBanner}
+            aria-label="Dismiss status message"
+            className="shrink-0 cursor-pointer rounded-base p-1 hover:opacity-75"
+          >
+            <X className="size-4" aria-hidden="true" />
+          </button>
         </div>
       )}
 
       {activeBanner.error && (
         <div
           role="alert"
-          className="pill-error flex items-start gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
+          className="pill-error flex items-start justify-between gap-2.5 rounded-base px-4 py-3 text-sm font-bold shadow-shadow"
         >
-          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span>{activeBanner.error}</span>
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <span>{activeBanner.error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={dismissBanner}
+            aria-label="Dismiss error message"
+            className="shrink-0 cursor-pointer rounded-base p-1 hover:opacity-75"
+          >
+            <X className="size-4" aria-hidden="true" />
+          </button>
         </div>
       )}
 
@@ -555,29 +648,74 @@ export function AccountsClient({
                         </div>
                       </TableCell>
                       <TableCell className="py-3">
-                        {acc.status === "REAUTH_REQUIRED" ? (
-                          <span className="pill-warning rounded-base px-2 py-0.5 text-xs font-bold whitespace-nowrap">
-                            Reauth needed
-                          </span>
-                        ) : (
-                          <span className="pill-success rounded-base px-2 py-0.5 text-xs font-bold whitespace-nowrap">
-                            Active
-                          </span>
-                        )}
+                        {(() => {
+                          const expired = isAccountExpired(acc);
+                          const needsReauth = accountNeedsReauth(acc);
+                          return (
+                            <div className="space-y-1">
+                              {needsReauth ? (
+                                <span className="pill-warning rounded-base px-2 py-0.5 text-xs font-bold whitespace-nowrap">
+                                  {expired ? "Token expired" : "Reauth needed"}
+                                </span>
+                              ) : (
+                                <span className="pill-success rounded-base px-2 py-0.5 text-xs font-bold whitespace-nowrap">
+                                  Active
+                                </span>
+                              )}
+                              <div className="text-[11px] text-muted-foreground whitespace-nowrap">
+                                {acc.hasRefreshToken
+                                  ? "Auto-refreshing"
+                                  : acc.expiresAt
+                                    ? `${expired ? "Expired" : "Expires"} ${formatShortExpiry(acc.expiresAt)}`
+                                    : acc.platform === "FACEBOOK" || acc.platform === "INSTAGRAM"
+                                      ? "Long-lived Page token"
+                                      : "Token stored"}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </TableCell>
                       <TableCell className="py-3 text-right">
-                        <div className="inline-flex items-center justify-end gap-1.5">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          {providerConfigured &&
+                            acc.platform === "INSTAGRAM" &&
+                            !acc.scopes.includes("instagram_manage_insights") && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="neutral"
+                                onClick={() => {
+                                  setIncludeMetaInsightsScope(true);
+                                  openOAuthPopup("meta", { metaInsights: true });
+                                }}
+                                disabled={connectingProvider !== null}
+                                className="cursor-pointer font-bold"
+                              >
+                                <RefreshCw
+                                  className={`size-3.5 ${connectingProvider === "meta" ? "motion-safe:animate-spin" : ""}`}
+                                  aria-hidden="true"
+                                />
+                                <span>Enable Insights</span>
+                              </Button>
+                            )}
                           {providerConfigured && (
                             <Button
                               type="button"
                               size="xs"
-                              variant="neutral"
+                              variant={accountNeedsReauth(acc) ? "default" : "neutral"}
                               onClick={() => openOAuthPopup(providerKey)}
                               disabled={connectingProvider !== null}
                               className="cursor-pointer font-bold"
                             >
-                              <RefreshCw className="size-3.5" aria-hidden="true" />
-                              <span>Reconnect</span>
+                              <RefreshCw
+                                className={`size-3.5 ${connectingProvider === providerKey ? "motion-safe:animate-spin" : ""}`}
+                                aria-hidden="true"
+                              />
+                              <span>
+                                {connectingProvider === providerKey
+                                  ? "Reconnecting…"
+                                  : "Reconnect"}
+                              </span>
                             </Button>
                           )}
                           <Button
@@ -613,7 +751,7 @@ export function AccountsClient({
               provider.platforms.includes(a.platform)
             ).length;
             const hasReauth = accounts.some(
-              (a) => provider.platforms.includes(a.platform) && a.status === "REAUTH_REQUIRED"
+              (a) => provider.platforms.includes(a.platform) && accountNeedsReauth(a)
             );
             const checklistOpen = Boolean(openChecklists[provider.id]);
 

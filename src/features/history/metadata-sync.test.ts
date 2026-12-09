@@ -6,6 +6,7 @@ import {
   extractKitDraftForPlatform,
   isKitDriftActionable,
   readMetadataChangelog,
+  resolveKitExperimentLabels,
   type MetadataChangelogEntry,
 } from "./metadata-sync";
 
@@ -177,5 +178,31 @@ test("isKitDriftActionable clears drift when live post was edited after latest k
       kitUpdatedAtIso: "2026-12-09T04:54:00.000Z",
     }),
     true
+  );
+});
+
+test("resolveKitExperimentLabels matches titleVariants and thumbnailVariants labels", () => {
+  const kitJson = JSON.stringify({
+    titleVariants: ["Judul Bet A", "Judul Bet B", "Judul Bet C"],
+    thumbnailVariants: [
+      { label: "Bet A", file: "thumb-a.png", path: "videos/lf-01/thumb-a.png" },
+      { label: "Bet B", file: "thumb-b.png", path: "videos/lf-01/thumb-b.png" },
+    ],
+  });
+
+  assert.deepEqual(
+    resolveKitExperimentLabels(kitJson, {
+      title: "Judul Bet B",
+      thumbnailPath: "videos/lf-01/thumb-b.png",
+    }),
+    { titleVariantLabel: "Variant 2", thumbnailVariantLabel: "Bet B" }
+  );
+
+  assert.deepEqual(
+    resolveKitExperimentLabels(kitJson, {
+      title: "Custom Title",
+      thumbnailPath: "videos/lf-01/thumb-a.png",
+    }),
+    { titleVariantLabel: null, thumbnailVariantLabel: "Bet A" }
   );
 });

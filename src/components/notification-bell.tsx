@@ -40,23 +40,20 @@ function CategoryIcon({ category }: { category: NotificationCategory }) {
   }
 }
 
-export function NotificationBell({
-  initialData,
-}: {
-  initialData: ActionableNotificationsPayload;
-}) {
+const EMPTY_NOTIFICATIONS: ActionableNotificationsPayload = {
+  totalCount: 0,
+  items: [],
+  workerOnline: false,
+  generatedAt: "",
+};
+
+export function NotificationBell() {
   const router = useRouter();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [open, setOpen] = useState(false);
-  const [data, setData] = useState<ActionableNotificationsPayload>(initialData);
-  const [prevInitial, setPrevInitial] = useState(initialData);
+  const [data, setData] = useState<ActionableNotificationsPayload>(EMPTY_NOTIFICATIONS);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
-
-  if (initialData !== prevInitial) {
-    setPrevInitial(initialData);
-    setData(initialData);
-  }
 
   const fetchLatest = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -65,6 +62,9 @@ export function NotificationBell({
       if (!res.ok) return;
       const next = (await res.json()) as ActionableNotificationsPayload;
       setData(next);
+      window.dispatchEvent(
+        new CustomEvent("hubz:worker-status", { detail: { workerOnline: next.workerOnline } })
+      );
     } catch {
       // Keep last known notifications on transient network error
     } finally {
@@ -73,13 +73,35 @@ export function NotificationBell({
   }, []);
 
   useEffect(() => {
+    let active = true;
+    const loadSilent = async () => {
+      try {
+        const res = await fetch("/api/notifications", { cache: "no-store" });
+        if (!res.ok || !active) return;
+        const next = (await res.json()) as ActionableNotificationsPayload;
+        if (!active) return;
+        setData(next);
+        window.dispatchEvent(
+          new CustomEvent("hubz:worker-status", { detail: { workerOnline: next.workerOnline } })
+        );
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+    void loadSilent();
+    const onRefresh = () => void loadSilent();
+    window.addEventListener("hubz:notifications-refresh", onRefresh);
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        void fetchLatest(true);
+        void loadSilent();
       }
     }, 60_000);
-    return () => window.clearInterval(id);
-  }, [fetchLatest]);
+    return () => {
+      active = false;
+      window.removeEventListener("hubz:notifications-refresh", onRefresh);
+      window.clearInterval(id);
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;

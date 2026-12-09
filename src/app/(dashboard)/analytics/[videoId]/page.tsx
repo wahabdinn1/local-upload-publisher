@@ -1,13 +1,36 @@
 import { notFound } from "next/navigation";
 import { VideoAnalyticsDetailClient } from "@/features/analytics/video-analytics-detail-client";
+import {
+  readMetadataChangelog,
+  resolveKitExperimentLabels,
+} from "@/features/history/metadata-sync";
 import { prisma } from "@/lib/prisma";
+import { resolveVideoDisplayTitle } from "@/lib/video-title";
 import {
   ANALYTICS_PLATFORMS,
   type AnalyticsJobInput,
   type AnalyticsPlatform,
+  toJakartaDateKey,
 } from "@/server/analytics/metrics";
 
 export const dynamic = "force-dynamic";
+
+export type VideoExperimentEvent = {
+  id: string;
+  jobId: string;
+  platform: AnalyticsPlatform;
+  dateKey: string;
+  updatedAtIso: string;
+  source: "manual" | "kit_sync";
+  fields: Array<"title" | "caption" | "tags" | "thumbnail">;
+  titleVariantLabel: string | null;
+  thumbnailVariantLabel: string | null;
+  beforeTitle: string | null;
+  afterTitle: string | null;
+  beforeThumbnailLabel: string | null;
+  viewsAtChange: number | null;
+  viewsAfterDelta: number | null;
+};
 
 export type VideoDetailPlatformJob = {
   jobId: string;
@@ -82,23 +105,14 @@ export default async function VideoAnalyticsDetailPage({
     notFound();
   }
 
-  let parsedTitle: string | null = null;
-  if (video.importedKitJson) {
-    try {
-      const kit = JSON.parse(video.importedKitJson) as {
-        titleVariants?: string[];
-        projectTitle?: string;
-      };
-      parsedTitle = kit.titleVariants?.[0] || kit.projectTitle || null;
-    } catch {
-      // ignore malformed kit JSON
-    }
-  }
-
   const publishedTitle =
     video.jobs.find((j) => j.status === "PUBLISHED" && j.title)?.title ?? null;
-  const displayTitle =
-    publishedTitle || parsedTitle || video.sourceProjectSlug || video.originalName;
+  const displayTitle = resolveVideoDisplayTitle({
+    jobTitle: publishedTitle,
+    metadataJson: video.importedKitJson,
+    sourceProjectSlug: video.sourceProjectSlug,
+    originalName: video.originalName,
+  });
 
   const analyticsInputs: AnalyticsJobInput[] = video.jobs
     .filter((j) => j.status === "PUBLISHED")
@@ -150,6 +164,63 @@ export default async function VideoAnalyticsDetailPage({
     };
   });
 
+  const experimentEvents: VideoExperimentEvent[] = [];
+  for (const job of video.jobs) {
+    const changelog = readMetadataChangelog(job.platformOptionsJson);
+    const sortedSnaps = [...job.metricSnapshots].sort((a, b) =>
+      a.dateKey.localeCompare(b.dateKey)
+    );
+    const latestSnap = sortedSnaps[sortedSnaps.length - 1] ?? null;
+
+    for (let idx = 0; idx < changelog.length; idx++) {
+      const entry = changelog[idx];
+      const changedTracked = entry.fields.some(
+        (f) => f === "title" || f === "thumbnail" || f === "caption" || f === "tags"
+      );
+      if (!changedTracked) continue;
+
+      const updatedDate = new Date(entry.updatedAt);
+      if (Number.isNaN(updatedDate.getTime())) continue;
+      const dateKey = toJakartaDateKey(updatedDate);
+      const inferredAfter = resolveKitExperimentLabels(video.importedKitJson, {
+        title: entry.after.title,
+      });
+
+      let baselineSnap: (typeof sortedSnaps)[number] | null = null;
+      for (const snap of sortedSnaps) {
+        if (snap.dateKey <= dateKey) {
+          baselineSnap = snap;
+        } else {
+          break;
+        }
+      }
+      const viewsAtChange = baselineSnap ? baselineSnap.views : null;
+      const viewsAfterDelta =
+        baselineSnap && latestSnap && latestSnap.dateKey > baselineSnap.dateKey
+          ? latestSnap.views - baselineSnap.views
+          : null;
+
+      experimentEvents.push({
+        id: `${job.id}:${entry.updatedAt}:${idx}`,
+        jobId: job.id,
+        platform: job.platform as AnalyticsPlatform,
+        dateKey,
+        updatedAtIso: entry.updatedAt,
+        source: entry.source,
+        fields: entry.fields,
+        titleVariantLabel: entry.titleVariantLabel ?? inferredAfter.titleVariantLabel,
+        thumbnailVariantLabel:
+          entry.thumbnailVariantLabel ?? entry.after.thumbnailLabel ?? null,
+        beforeTitle: entry.before.title,
+        afterTitle: entry.after.title,
+        beforeThumbnailLabel: entry.before.thumbnailLabel ?? null,
+        viewsAtChange,
+        viewsAfterDelta,
+      });
+    }
+  }
+  experimentEvents.sort((a, b) => a.updatedAtIso.localeCompare(b.updatedAtIso));
+
   const coveredPlatforms = new Set(
     video.jobs
       .filter((j) => j.status === "PUBLISHED" || j.status === "PLATFORM_SCHEDULED")
@@ -176,6 +247,7 @@ export default async function VideoAnalyticsDetailPage({
       }}
       analyticsJobs={analyticsInputs}
       platformJobs={platformJobs}
+      experimentEvents={experimentEvents}
       missingPlatforms={missingPlatforms}
       lastSyncedAt={lastSyncSetting?.value ?? null}
     />

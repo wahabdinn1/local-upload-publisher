@@ -1,6 +1,7 @@
 import Link from "next/link";
 import {
   ArrowUpRight,
+  ExternalLink,
   Film,
   FolderSync,
   Send,
@@ -19,12 +20,21 @@ import {
 } from "@/components/ui/table";
 import { countUnimportedHubzProjects } from "@/features/hubz-importer/scanner";
 import { prisma } from "@/lib/prisma";
-import { formatDurationMs, formatJakartaDateTime } from "@/lib/time";
+import {
+  formatDurationMs,
+  formatJakartaDateTime,
+  resolveEffectiveCalendarDate,
+  utcToJakartaLocalInput,
+} from "@/lib/time";
 import { resolveVideoDisplayTitle } from "@/lib/video-title";
 
 export const dynamic = "force-dynamic";
 
 export default async function OverviewPage() {
+  const now = new Date();
+  const thirtyDaysAgo = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+  const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+
   const [
     videoCount,
     scheduledCount,
@@ -33,11 +43,12 @@ export default async function OverviewPage() {
     upcomingJobs,
     recentPublishedJobs,
     recentVideos,
-    platformCounts,
+    publishedPlatformCounts,
+    recent24hPlatformCounts,
     unimportedCount,
-    connectedTikTok,
+    connectedAccounts,
     videoTimestamps,
-    publishedTimestamps,
+    publishedJobsWindow,
   ] = await Promise.all([
     prisma.video.count(),
     prisma.publishJob.count({
@@ -71,13 +82,15 @@ export default async function OverviewPage() {
             thumbnail9x16Path: true,
             thumbnail16x9Path: true,
             durationMs: true,
+            width: true,
+            height: true,
           },
         },
       },
     }),
     prisma.publishJob.findMany({
       where: { status: { in: ["PUBLISHED", "FAILED"] } },
-      orderBy: { updatedAt: "desc" },
+      orderBy: { scheduledAtUtc: "desc" },
       take: 8,
       include: {
         video: {
@@ -88,6 +101,8 @@ export default async function OverviewPage() {
             thumbnail9x16Path: true,
             thumbnail16x9Path: true,
             durationMs: true,
+            width: true,
+            height: true,
           },
         },
       },
@@ -99,36 +114,53 @@ export default async function OverviewPage() {
     }),
     prisma.publishJob.groupBy({
       by: ["platform"],
-      where: { status: { notIn: ["CANCELLED"] } },
+      where: { status: "PUBLISHED" },
+      _count: { _all: true },
+    }),
+    prisma.publishJob.groupBy({
+      by: ["platform"],
+      where: { status: "PUBLISHED", updatedAt: { gte: oneDayAgo } },
       _count: { _all: true },
     }),
     countUnimportedHubzProjects(),
-    prisma.connectedAccount.findFirst({
-      where: { platform: "TIKTOK", status: "CONNECTED" },
-      select: { displayName: true, scopes: true },
+    prisma.connectedAccount.findMany({
+      where: { status: "CONNECTED" },
+      select: { platform: true, displayName: true, scopes: true },
     }),
     prisma.video.findMany({
+      where: { createdAt: { gte: thirtyDaysAgo } },
       orderBy: { createdAt: "asc" },
       select: { createdAt: true },
     }),
     prisma.publishJob.findMany({
-      where: { status: "PUBLISHED" },
-      orderBy: { updatedAt: "asc" },
-      select: { updatedAt: true },
+      where: {
+        status: "PUBLISHED",
+        OR: [{ scheduledAtUtc: { gte: thirtyDaysAgo } }, { updatedAt: { gte: thirtyDaysAgo } }],
+      },
+      select: { status: true, scheduledAtUtc: true, updatedAt: true },
     }),
   ]);
 
   const showingUpcoming = upcomingJobs.length > 0;
   const dispatchRows = showingUpcoming ? upcomingJobs : recentPublishedJobs;
-  const jobsByPlatform = new Map(
-    platformCounts.map((row) => [row.platform, row._count._all])
+  const publishedByPlatform = new Map(
+    publishedPlatformCounts.map((row) => [row.platform, row._count._all])
   );
+  const last24hByPlatform = new Map(
+    recent24hPlatformCounts.map((row) => [row.platform, row._count._all])
+  );
+  const accountByPlatform = new Map<string, { displayName: string; scopes: string }>();
+  for (const acc of connectedAccounts) {
+    if (!accountByPlatform.has(acc.platform)) {
+      accountByPlatform.set(acc.platform, { displayName: acc.displayName, scopes: acc.scopes });
+    }
+  }
 
   function buildDailyCumulativeSpark(dates: Date[]): number[] {
     if (dates.length === 0) return [0, 0];
     const buckets = new Map<string, number>();
     for (const d of dates) {
-      const key = d.toISOString().slice(0, 10);
+      const key = utcToJakartaLocalInput(d).slice(0, 10);
       buckets.set(key, (buckets.get(key) ?? 0) + 1);
     }
     const sorted = Array.from(buckets.entries()).sort((a, b) => a[0].localeCompare(b[0]));
@@ -141,14 +173,20 @@ export default async function OverviewPage() {
   }
 
   const librarySpark = buildDailyCumulativeSpark(videoTimestamps.map((v) => v.createdAt));
-  const publishedSpark = buildDailyCumulativeSpark(publishedTimestamps.map((j) => j.updatedAt));
-  const platformSpark = ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"].map(
-    (p) => jobsByPlatform.get(p) ?? 0
+  const publishedSpark = buildDailyCumulativeSpark(
+    publishedJobsWindow.map((j) =>
+      resolveEffectiveCalendarDate({
+        status: j.status,
+        scheduledAtUtc: j.scheduledAtUtc,
+        updatedAt: j.updatedAt,
+      })
+    )
   );
 
   const metrics = [
     {
       label: "Videos in library",
+      href: "/library",
       value: videoCount,
       badge: unimportedCount > 0 ? `+${unimportedCount} new` : "Synced",
       badgeClass: unimportedCount > 0 ? "pill-warning" : "pill-success",
@@ -158,26 +196,29 @@ export default async function OverviewPage() {
     },
     {
       label: "Active schedule",
+      href: "/queue",
       value: scheduledCount,
       badge: scheduledCount > 0 ? "Queued" : "Clear",
       badgeClass: scheduledCount > 0 ? "pill-info" : "pill-neutral",
       detail: "Native & local worker",
-      spark: platformSpark,
+      spark: null,
       sparkFill: "var(--chart-1)",
     },
     {
       label: "Action required",
+      href: "/queue?filter=ACTION_REQUIRED",
       value: actionRequiredCount,
       badge: actionRequiredCount > 0 ? "Attention" : "All clear",
       badgeClass: actionRequiredCount > 0 ? "pill-error" : "pill-success",
       detail: "Manual / assisted tasks",
-      spark: [0, actionRequiredCount],
+      spark: null,
       sparkFill: "var(--chart-3)",
     },
     {
       label: "Published",
+      href: "/history",
       value: publishedCount,
-      badge: `${platformCounts.length} channels`,
+      badge: `${publishedPlatformCounts.length} ${publishedPlatformCounts.length === 1 ? "channel" : "channels"}`,
       badgeClass: "pill-success",
       detail: "Completed dispatches",
       spark: publishedSpark,
@@ -185,42 +226,51 @@ export default async function OverviewPage() {
     },
   ];
 
+  const ytAccount = accountByPlatform.get("YOUTUBE");
+  const fbAccount = accountByPlatform.get("FACEBOOK");
+  const igAccount = accountByPlatform.get("INSTAGRAM");
+  const ttAccount = accountByPlatform.get("TIKTOK");
+
   const channels = [
     {
       platform: "YOUTUBE",
-      spec: "Native scheduled Shorts",
-      quota: "100 / day",
-      limit: "Up to 180s vertical video with custom covers",
-      jobCount: jobsByPlatform.get("YOUTUBE") ?? 0,
+      connected: Boolean(ytAccount),
+      spec: ytAccount ? ytAccount.displayName : "Not connected",
+      quota: `${last24hByPlatform.get("YOUTUBE") ?? 0} / 100 (24h)`,
+      limit: "Shorts <= 180s or landscape standard Video with custom thumbnails",
+      jobCount: publishedByPlatform.get("YOUTUBE") ?? 0,
     },
     {
       platform: "FACEBOOK",
-      spec: "Reels & Page Video",
-      quota: "30 / 24h",
-      limit: "Reels up to 90s; longer videos post as Page Video",
-      jobCount: jobsByPlatform.get("FACEBOOK") ?? 0,
+      connected: Boolean(fbAccount),
+      spec: fbAccount ? fbAccount.displayName : "Not connected",
+      quota: `${last24hByPlatform.get("FACEBOOK") ?? 0} / 30 (24h)`,
+      limit: "Reels up to 90s; longer videos post as Page Video with custom cover",
+      jobCount: publishedByPlatform.get("FACEBOOK") ?? 0,
     },
     {
       platform: "INSTAGRAM",
-      spec: "Direct Reels publishing",
-      quota: "100 / 24h",
-      limit: "3s to 15m Reels dispatched by local worker",
-      jobCount: jobsByPlatform.get("INSTAGRAM") ?? 0,
+      connected: Boolean(igAccount),
+      spec: igAccount ? igAccount.displayName : "Not connected",
+      quota: `${last24hByPlatform.get("INSTAGRAM") ?? 0} / 100 (24h)`,
+      limit: "Short-form Reels up to 180s dispatched by local worker",
+      jobCount: publishedByPlatform.get("INSTAGRAM") ?? 0,
     },
     {
       platform: "TIKTOK",
-      spec: connectedTikTok
-        ? connectedTikTok.scopes.includes("video.publish")
-          ? "Direct Post & Inbox Drafts"
-          : "Inbox Drafts"
+      connected: Boolean(ttAccount),
+      spec: ttAccount
+        ? ttAccount.scopes.includes("video.publish")
+          ? `${ttAccount.displayName} (Direct Post)`
+          : `${ttAccount.displayName} (Inbox Drafts)`
         : "Assisted workflow",
-      quota: connectedTikTok ? "Up to 1 GB" : "Web Scheduler",
-      limit: connectedTikTok
-        ? connectedTikTok.scopes.includes("video.publish")
-          ? `Connected as ${connectedTikTok.displayName} (Direct Post & Drafts ready)`
-          : `Connected as ${connectedTikTok.displayName} (finish posting in TikTok app)`
-        : "1-click copy caption and cover",
-      jobCount: jobsByPlatform.get("TIKTOK") ?? 0,
+      quota: ttAccount ? `${last24hByPlatform.get("TIKTOK") ?? 0} today` : "Manual copy",
+      limit: ttAccount
+        ? ttAccount.scopes.includes("video.publish")
+          ? "Direct Post & Inbox Drafts ready for short-form <= 180s"
+          : "Inbox Drafts ready (finish posting in TikTok app)"
+        : "1-click copy caption and cover in Queue",
+      jobCount: publishedByPlatform.get("TIKTOK") ?? 0,
     },
   ];
 
@@ -233,7 +283,7 @@ export default async function OverviewPage() {
             Studio overview
           </h1>
           <p className="text-sm text-muted-foreground">
-            Track imported short-form reels, publish schedules, and connected channel limits.
+            Track imported short-form and long-form videos, publish schedules, and channel status.
           </p>
         </div>
 
@@ -256,12 +306,12 @@ export default async function OverviewPage() {
             render={<Link href="/compose" />}
           >
             <Send className="size-4" aria-hidden="true" />
-            <span>Batch schedule</span>
+            <span>Batch compose</span>
           </Button>
         </div>
       </div>
 
-      {/* Bold Neobrutalism KPI Tiles with Mini Sparklines */}
+      {/* Bold Neobrutalism KPI Tiles */}
       <section aria-label="Publishing metrics" className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {metrics.map((m, idx) => (
           <div
@@ -269,9 +319,12 @@ export default async function OverviewPage() {
             className={`neo-card neo-enter neo-delay-${idx + 1} p-5 flex flex-col justify-between gap-4`}
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-heading font-bold text-foreground">
+              <Link
+                href={m.href}
+                className="text-xs font-heading font-bold text-foreground underline-offset-4 hover:underline"
+              >
                 {m.label}
-              </span>
+              </Link>
               <span
                 className={`${m.badgeClass} inline-flex items-center gap-0.5 rounded-base px-2 py-0.5 text-xs font-bold whitespace-nowrap`}
               >
@@ -280,9 +333,12 @@ export default async function OverviewPage() {
             </div>
             <div className="flex items-end justify-between gap-3">
               <div className="min-w-0 space-y-1">
-                <div className="tabular-num font-heading text-4xl font-bold leading-none text-foreground">
+                <Link
+                  href={m.href}
+                  className="tabular-num block font-heading text-4xl font-bold leading-none text-foreground hover:opacity-80"
+                >
                   {m.value}
-                </div>
+                </Link>
                 <div className="flex items-center gap-2 text-xs text-muted-foreground">
                   <span className="truncate">{m.detail}</span>
                   {m.label === "Published" && publishedCount > 0 && (
@@ -296,11 +352,13 @@ export default async function OverviewPage() {
                   )}
                 </div>
               </div>
-              <KpiSparkline
-                values={m.spark}
-                fillVar={m.sparkFill}
-                label={`${m.label} trend`}
-              />
+              {m.spark && (
+                <KpiSparkline
+                  values={m.spark}
+                  fillVar={m.sparkFill}
+                  label={`${m.label} 30-day trend`}
+                />
+              )}
             </div>
           </div>
         ))}
@@ -330,8 +388,8 @@ export default async function OverviewPage() {
                   </h3>
                   <p className="text-xs text-muted-foreground max-w-[46ch]">
                     {unimportedCount > 0
-                      ? `${unimportedCount} generated video projects are waiting in your local folders. Import them in Library, then schedule together in Batch Compose.`
-                      : "Select imported reels from Library and schedule across all platforms in Batch Compose."}
+                      ? `${unimportedCount} generated video projects are waiting in your local folders. Import them in Library, then schedule together in Batch compose.`
+                      : "Select imported videos from Library and schedule across all platforms in Batch compose."}
                   </p>
                 </div>
                 <Button
@@ -339,7 +397,7 @@ export default async function OverviewPage() {
                   nativeButton={false}
                   render={<Link href={unimportedCount > 0 ? "/library" : "/compose"} />}
                 >
-                  {unimportedCount > 0 ? "Sync projects" : "Open batch compose"}
+                  {unimportedCount > 0 ? "Open library" : "Open batch compose"}
                 </Button>
               </div>
             ) : (
@@ -368,15 +426,39 @@ export default async function OverviewPage() {
                       sourceProjectSlug: job.video.sourceProjectSlug,
                       originalName: job.video.originalName,
                     });
+                    const isLandscape =
+                      job.video.width != null &&
+                      job.video.height != null &&
+                      job.video.width > job.video.height;
+                    const thumbPath = isLandscape
+                      ? job.video.thumbnail16x9Path || job.video.thumbnail9x16Path
+                      : job.video.thumbnail9x16Path || job.video.thumbnail16x9Path;
+                    const effectiveDate = resolveEffectiveCalendarDate({
+                      status: job.status,
+                      scheduledAtUtc: job.scheduledAtUtc,
+                      updatedAt: job.updatedAt,
+                    });
+                    const rowHref = showingUpcoming
+                      ? "/queue"
+                      : job.status === "FAILED"
+                        ? "/history?status=FAILED"
+                        : "/history";
+
                     return (
                       <TableRow key={job.id} className="row-interactive bg-secondary-background">
                         <TableCell className="px-3 py-2.5">
                           <div className="flex items-center gap-2.5 min-w-0">
-                            <div className="media-frame h-10 w-6 shrink-0 rounded-base border-2 border-border">
-                              {job.video.thumbnail9x16Path || job.video.thumbnail16x9Path ? (
+                            <div
+                              className={
+                                isLandscape
+                                  ? "media-frame h-9 w-16 shrink-0 rounded-base border-2 border-border"
+                                  : "media-frame h-10 w-6 shrink-0 rounded-base border-2 border-border"
+                              }
+                            >
+                              {thumbPath ? (
                                 // eslint-disable-next-line @next/next/no-img-element
                                 <img
-                                  src={`/api/media/stream/${job.video.thumbnail9x16Path || job.video.thumbnail16x9Path}`}
+                                  src={`/api/media/stream/${thumbPath}`}
                                   alt=""
                                   loading="lazy"
                                   className="h-full w-full object-cover"
@@ -388,14 +470,28 @@ export default async function OverviewPage() {
                               )}
                             </div>
                             <div className="min-w-0">
-                              <div
+                              <Link
+                                href={rowHref}
                                 title={displayTitle}
-                                className="truncate text-sm font-bold text-foreground max-w-[185px]"
+                                className="block truncate text-sm font-bold text-foreground underline-offset-4 hover:underline max-w-[200px]"
                               >
                                 {displayTitle}
-                              </div>
-                              <div className="tabular-num font-mono text-xs text-muted-foreground">
-                                {formatDurationMs(job.video.durationMs)}
+                              </Link>
+                              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                                <span className="tabular-num font-mono">
+                                  {formatDurationMs(job.video.durationMs)}
+                                </span>
+                                {job.publishedUrl && (
+                                  <a
+                                    href={job.publishedUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-0.5 font-bold text-foreground underline decoration-1 underline-offset-2 hover:opacity-75"
+                                  >
+                                    <span>Open</span>
+                                    <ExternalLink className="size-2.5" aria-hidden="true" />
+                                  </a>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -405,7 +501,7 @@ export default async function OverviewPage() {
                         </TableCell>
                         <TableCell className="tabular-num px-2.5 py-2.5 text-xs font-bold text-foreground whitespace-nowrap">
                           {formatJakartaDateTime(
-                            showingUpcoming ? job.scheduledAtUtc : job.updatedAt
+                            showingUpcoming ? job.scheduledAtUtc : effectiveDate
                           )}
                         </TableCell>
                         <TableCell className="px-3 py-2.5">
@@ -419,12 +515,12 @@ export default async function OverviewPage() {
             )}
           </div>
 
-          {/* Recent Imported Reels */}
+          {/* Recent Imported Videos */}
           {recentVideos.length > 0 && (
             <div className="pt-2 space-y-3">
               <div className="flex items-baseline justify-between">
                 <h2 className="text-lg font-bold tracking-tight text-foreground">
-                  Recent library reels
+                  Recent library videos
                 </h2>
                 <Link
                   href="/library"
@@ -435,7 +531,11 @@ export default async function OverviewPage() {
               </div>
               <div className="grid gap-4 grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-4">
                 {recentVideos.map((v) => {
-                  const thumb = v.thumbnail9x16Path || v.thumbnail16x9Path;
+                  const isLandscape =
+                    v.width != null && v.height != null && v.width > v.height;
+                  const thumb = isLandscape
+                    ? v.thumbnail16x9Path || v.thumbnail9x16Path
+                    : v.thumbnail9x16Path || v.thumbnail16x9Path;
                   const cardTitle = resolveVideoDisplayTitle({
                     metadataJson: v.importedKitJson,
                     sourceProjectSlug: v.sourceProjectSlug,
@@ -447,14 +547,18 @@ export default async function OverviewPage() {
                       href={`/compose?videos=${v.id}`}
                       className="neo-card overflow-hidden transition-transform duration-150 hover:translate-x-boxShadowX hover:translate-y-boxShadowY hover:shadow-none motion-reduce:transition-none motion-reduce:hover:translate-x-0 motion-reduce:hover:translate-y-0"
                     >
-                      <div className="media-frame aspect-[9/14] w-full border-b-2 border-border">
+                      <div className="media-frame aspect-[9/14] w-full border-b-2 border-border bg-background">
                         {thumb ? (
                           // eslint-disable-next-line @next/next/no-img-element
                           <img
                             src={`/api/media/stream/${thumb}`}
                             alt=""
                             loading="lazy"
-                            className="h-full w-full object-cover"
+                            className={
+                              isLandscape
+                                ? "h-full w-full object-contain"
+                                : "h-full w-full object-cover"
+                            }
                           />
                         ) : (
                           <div className="flex h-full items-center justify-center">
@@ -479,11 +583,11 @@ export default async function OverviewPage() {
           )}
         </section>
 
-        {/* Right: Channel Limits */}
+        {/* Right: Channel Status & Limits */}
         <aside className="space-y-4 min-w-0">
           <div className="flex items-baseline justify-between">
             <h2 className="text-xl font-bold tracking-tight text-foreground">
-              Channel limits
+              Channel status
             </h2>
             <Link
               href="/accounts"
@@ -503,9 +607,17 @@ export default async function OverviewPage() {
                   </span>
                 </div>
                 <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-                  <span className="font-medium text-foreground">{ch.spec}</span>
-                  <span className="tabular-num font-mono">
-                    {ch.jobCount} {ch.jobCount === 1 ? "job" : "jobs"}
+                  <span
+                    className={
+                      ch.connected
+                        ? "truncate font-bold text-foreground"
+                        : "truncate font-medium text-muted-foreground"
+                    }
+                  >
+                    {ch.spec}
+                  </span>
+                  <span className="tabular-num shrink-0 font-mono">
+                    {ch.jobCount} live
                   </span>
                 </div>
                 <p className="text-xs text-muted-foreground">{ch.limit}</p>

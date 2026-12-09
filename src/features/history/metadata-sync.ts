@@ -30,14 +30,69 @@ export type MetadataChangelogEntry = {
     title: string | null;
     caption: string;
     tags?: string[];
+    thumbnailLabel?: string | null;
   };
   after: {
     title: string | null;
     caption: string;
     tags?: string[];
+    thumbnailLabel?: string | null;
   };
+  titleVariantLabel?: string | null;
+  thumbnailVariantLabel?: string | null;
   note?: string | null;
 };
+
+export function resolveKitExperimentLabels(
+  importedKitJson: string | null | undefined,
+  opts: {
+    title?: string | null;
+    thumbnailPath?: string | null;
+  }
+): {
+  titleVariantLabel: string | null;
+  thumbnailVariantLabel: string | null;
+} {
+  const kit = safeJsonParse<Partial<ParsedHubzKit>>(importedKitJson);
+  if (!kit || typeof kit !== "object") {
+    return { titleVariantLabel: null, thumbnailVariantLabel: null };
+  }
+
+  let titleVariantLabel: string | null = null;
+  const cleanTitle = normalizeText(opts.title);
+  if (cleanTitle && Array.isArray(kit.titleVariants)) {
+    const idx = kit.titleVariants.findIndex(
+      (v) => typeof v === "string" && normalizeText(v).toLowerCase() === cleanTitle.toLowerCase()
+    );
+    if (idx >= 0) {
+      titleVariantLabel = `Variant ${idx + 1}`;
+    }
+  }
+
+  let thumbnailVariantLabel: string | null = null;
+  const cleanThumb = (opts.thumbnailPath ?? "").trim().replace(/\\/g, "/");
+  if (cleanThumb && Array.isArray(kit.thumbnailVariants)) {
+    const matched = kit.thumbnailVariants.find((v) => {
+      if (!v || typeof v !== "object") return false;
+      const vPath = typeof v.path === "string" ? v.path.trim().replace(/\\/g, "/") : "";
+      const vFile =
+        typeof v.file === "string"
+          ? v.file.trim()
+          : typeof (v as { filename?: unknown }).filename === "string"
+            ? String((v as { filename?: unknown }).filename).trim()
+            : "";
+      return (
+        (vPath && vPath === cleanThumb) ||
+        (vFile && (cleanThumb.endsWith(`/${vFile}`) || cleanThumb === vFile))
+      );
+    });
+    if (matched && typeof matched.label === "string" && matched.label.trim()) {
+      thumbnailVariantLabel = matched.label.trim();
+    }
+  }
+
+  return { titleVariantLabel, thumbnailVariantLabel };
+}
 
 function normalizeText(value: string | null | undefined): string {
   return (value ?? "").replace(/\r\n/g, "\n").trim();

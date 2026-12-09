@@ -149,38 +149,44 @@ function readSelectedThumbnailPath(
 export default async function HistoryPage({
   searchParams,
 }: {
-  searchParams: Promise<{ status?: string }>;
+  searchParams: Promise<{ status?: string; q?: string }>;
 }) {
   const params = await searchParams;
+  const initialSearch = typeof params.q === "string" ? params.q.trim() : "";
   const initialStatus =
     params.status === "PUBLISHED" ||
     params.status === "PLATFORM_SCHEDULED" ||
     params.status === "DRIFT" ||
-    params.status === "FAILED"
+    params.status === "FAILED" ||
+    params.status === "CANCELLED"
       ? params.status
       : "ALL";
-  const jobs = await prisma.publishJob.findMany({
-    where: {
-      status: { in: ["PUBLISHED", "PLATFORM_SCHEDULED", "FAILED", "CANCELLED"] },
-    },
-    orderBy: { updatedAt: "desc" },
-    take: 150,
-    include: {
-      video: {
-        select: {
-          sourceProjectSlug: true,
-          originalName: true,
-          importedKitJson: true,
-          durationMs: true,
-          width: true,
-          height: true,
-          thumbnail16x9Path: true,
-          thumbnail9x16Path: true,
-          updatedAt: true,
+  const historyWhere = {
+    status: { in: ["PUBLISHED", "PLATFORM_SCHEDULED", "FAILED", "CANCELLED"] },
+  };
+  const [totalCount, jobs] = await Promise.all([
+    prisma.publishJob.count({ where: historyWhere }),
+    prisma.publishJob.findMany({
+      where: historyWhere,
+      orderBy: { updatedAt: "desc" },
+      take: 300,
+      include: {
+        video: {
+          select: {
+            sourceProjectSlug: true,
+            originalName: true,
+            importedKitJson: true,
+            durationMs: true,
+            width: true,
+            height: true,
+            thumbnail16x9Path: true,
+            thumbnail9x16Path: true,
+            updatedAt: true,
+          },
         },
       },
-    },
-  });
+    }),
+  ]);
 
   const serialized: HistoryJobItem[] = jobs.map((job) => {
     const displayTitle = resolveVideoDisplayTitle({
@@ -198,8 +204,10 @@ export default async function HistoryPage({
 
     return {
       id: job.id,
+      videoId: job.videoId,
       platform: job.platform,
       status: job.status,
+      lastErrorMessage: job.lastErrorMessage,
       title: job.title,
       displayTitle,
       caption: job.caption,
@@ -239,5 +247,14 @@ export default async function HistoryPage({
     };
   });
 
-  return <HistoryClient initialJobs={serialized} initialStatusFilter={initialStatus} />;
+  serialized.sort((a, b) => b.effectiveDateIso.localeCompare(a.effectiveDateIso));
+
+  return (
+    <HistoryClient
+      initialJobs={serialized}
+      totalCount={totalCount}
+      initialStatusFilter={initialStatus}
+      initialSearch={initialSearch}
+    />
+  );
 }

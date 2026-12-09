@@ -61,8 +61,10 @@ import { TikTokUrlButton } from "./tiktok-url-button";
 
 export type HistoryJobItem = {
   id: string;
+  videoId?: string;
   platform: string;
   status: string;
+  lastErrorMessage?: string | null;
   title: string | null;
   displayTitle: string;
   caption: string;
@@ -92,12 +94,14 @@ type BatchSyncSnapshotItem = {
   displayTitle: string;
   changedFields: MetadataFieldKey[];
   titleDiff: { before: string; after: string } | null;
+  captionDiff: { before: string; after: string } | null;
+  tagsDiff: { before: string[]; after: string[] } | null;
   status: "pending" | "syncing" | "ok" | "failed";
   error?: string;
 };
 
 type PlatformTab = "ALL" | "YOUTUBE" | "FACEBOOK" | "INSTAGRAM" | "TIKTOK";
-type StatusFilter = "ALL" | "PUBLISHED" | "PLATFORM_SCHEDULED" | "DRIFT" | "FAILED";
+type StatusFilter = "ALL" | "PUBLISHED" | "PLATFORM_SCHEDULED" | "DRIFT" | "FAILED" | "CANCELLED";
 
 const PLATFORM_TABS: Array<{ id: PlatformTab; label: string }> = [
   { id: "ALL", label: "All" },
@@ -109,10 +113,14 @@ const PLATFORM_TABS: Array<{ id: PlatformTab; label: string }> = [
 
 export function HistoryClient({
   initialJobs,
+  totalCount,
   initialStatusFilter = "ALL",
+  initialSearch = "",
 }: {
   initialJobs: HistoryJobItem[];
+  totalCount?: number;
   initialStatusFilter?: StatusFilter;
+  initialSearch?: string;
 }) {
   const router = useRouter();
   const [jobs, setJobs] = useState<HistoryJobItem[]>(initialJobs);
@@ -123,7 +131,12 @@ export function HistoryClient({
     setPrevStatusParam(initialStatusFilter);
     setStatusFilter(initialStatusFilter);
   }
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialSearch);
+  const [prevInitialSearch, setPrevInitialSearch] = useState(initialSearch);
+  if (initialSearch !== prevInitialSearch) {
+    setPrevInitialSearch(initialSearch);
+    setSearch(initialSearch);
+  }
   const [syncingKits, setSyncingKits] = useState(false);
   const [changelogTarget, setChangelogTarget] = useState<HistoryJobItem | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -138,6 +151,7 @@ export function HistoryClient({
     currentTitle: string;
   } | null>(null);
   const [bulkRetrying, setBulkRetrying] = useState(false);
+  const [retryingRowId, setRetryingRowId] = useState<string | null>(null);
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
 
@@ -210,8 +224,8 @@ export function HistoryClient({
       if (statusFilter === "PUBLISHED" && job.status !== "PUBLISHED") return false;
       if (statusFilter === "PLATFORM_SCHEDULED" && job.status !== "PLATFORM_SCHEDULED")
         return false;
-      if (statusFilter === "FAILED" && job.status !== "FAILED" && job.status !== "CANCELLED")
-        return false;
+      if (statusFilter === "FAILED" && job.status !== "FAILED") return false;
+      if (statusFilter === "CANCELLED" && job.status !== "CANCELLED") return false;
       if (statusFilter === "DRIFT" && !kitDiff?.hasChanges) return false;
       if (!q) return true;
       return (
@@ -276,6 +290,12 @@ export function HistoryClient({
       changedFields: kitDiff?.changedFields ?? [],
       titleDiff: kitDiff?.title.changed
         ? { before: kitDiff.title.before, after: kitDiff.title.after }
+        : null,
+      captionDiff: kitDiff?.caption.changed
+        ? { before: kitDiff.caption.before, after: kitDiff.caption.after }
+        : null,
+      tagsDiff: kitDiff?.tags.changed
+        ? { before: kitDiff.tags.before, after: kitDiff.tags.after }
         : null,
       status: "pending",
     }));
@@ -405,6 +425,7 @@ export function HistoryClient({
         toast.warning(`Synced ${succeeded}/${targets.length} posts (${failed} failed).`);
         setBulkSyncOpen(true);
       }
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
     } finally {
       setBulkSyncProgress(null);
@@ -436,12 +457,40 @@ export function HistoryClient({
         toast.success(
           `Moved ${requeued} failed job${requeued === 1 ? "" : "s"} back to active queue.`
         );
+        window.dispatchEvent(new Event("hubz:notifications-refresh"));
         router.refresh();
       } else {
         toast.error("Failed to requeue selected jobs.");
       }
+    } catch {
+      toast.error("Network error while retrying failed jobs.");
     } finally {
       setBulkRetrying(false);
+    }
+  }
+
+  async function handleRetryRow(job: HistoryJobItem) {
+    setRetryingRowId(job.id);
+    try {
+      const res = await fetch(`/api/jobs/${job.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "READY" }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        toast.error(data.error ?? "Failed to retry job.");
+        return;
+      }
+      setJobs((prev) => prev.filter((j) => j.id !== job.id));
+      setSelectedIds((prev) => prev.filter((id) => id !== job.id));
+      toast.success("Moved job back to active queue.");
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
+      router.refresh();
+    } catch {
+      toast.error("Network error while retrying job.");
+    } finally {
+      setRetryingRowId(null);
     }
   }
 
@@ -465,10 +514,13 @@ export function HistoryClient({
           `Deleted ${deletedSet.size} history record${deletedSet.size === 1 ? "" : "s"}.`
         );
         setBulkDeleteOpen(false);
+        window.dispatchEvent(new Event("hubz:notifications-refresh"));
         router.refresh();
       } else {
         toast.error("Failed to delete selected history records.");
       }
+    } catch {
+      toast.error("Network error while deleting history records.");
     } finally {
       setBulkDeleting(false);
     }
@@ -495,7 +547,10 @@ export function HistoryClient({
           ? `Refreshed ${data.updated} updated kit${data.updated === 1 ? "" : "s"} from disk.`
           : "All local kits are already up to date."
       );
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
+    } catch {
+      toast.error("Network error while refreshing local kits.");
     } finally {
       setSyncingKits(false);
     }
@@ -634,6 +689,7 @@ export function HistoryClient({
                 { id: "PLATFORM_SCHEDULED", label: "Scheduled" },
                 { id: "DRIFT", label: "Needs sync" },
                 { id: "FAILED", label: "Failed" },
+                { id: "CANCELLED", label: "Cancelled" },
               ] as const
             ).map((pill) => {
               const active = statusFilter === pill.id;
@@ -800,9 +856,10 @@ export function HistoryClient({
             </Button>
           </div>
         ) : (
-          <div className="max-h-[75vh] overflow-auto">
+          <>
+          <div className="overflow-x-auto">
             <Table className="border-0">
-              <TableHeader className="sticky top-0 z-10">
+              <TableHeader>
                 <TableRow className="table-head-wash">
                   <TableHead className="w-10 px-3">
                     <Checkbox
@@ -873,12 +930,22 @@ export function HistoryClient({
                           )}
                         </div>
                         <div className="min-w-0">
-                          <div
-                            title={job.displayTitle}
-                            className="truncate font-bold text-foreground max-w-[220px] xl:max-w-[380px]"
-                          >
-                            {job.displayTitle}
-                          </div>
+                          {job.videoId ? (
+                            <Link
+                              href={`/analytics/${job.videoId}`}
+                              title={job.displayTitle}
+                              className="block truncate font-bold text-foreground max-w-[220px] xl:max-w-[380px] underline-offset-4 hover:underline"
+                            >
+                              {job.displayTitle}
+                            </Link>
+                          ) : (
+                            <div
+                              title={job.displayTitle}
+                              className="truncate font-bold text-foreground max-w-[220px] xl:max-w-[380px]"
+                            >
+                              {job.displayTitle}
+                            </div>
+                          )}
                           {job.sourceProjectSlug && (
                             <div className="truncate font-mono text-[11px] text-muted-foreground max-w-[220px] xl:max-w-[380px]">
                               {job.sourceProjectSlug}
@@ -948,6 +1015,15 @@ export function HistoryClient({
                             )}
                           </div>
                         )}
+
+                        {job.status === "FAILED" && job.lastErrorMessage && (
+                          <p
+                            title={job.lastErrorMessage}
+                            className="line-clamp-2 max-w-[30ch] text-[11px] font-medium text-destructive"
+                          >
+                            {job.lastErrorMessage}
+                          </p>
+                        )}
                       </div>
                     </TableCell>
 
@@ -974,18 +1050,42 @@ export function HistoryClient({
                     <TableCell className="py-3">
                       <div className="flex flex-wrap items-center gap-2">
                         {job.publishedUrl ? (
-                          <a
-                            href={job.publishedUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex min-h-8 items-center gap-1 text-xs font-bold underline decoration-2 underline-offset-4 whitespace-nowrap"
-                          >
-                            <span>Open post</span>
-                            <ExternalLink className="size-3" aria-hidden="true" />
-                          </a>
+                          <>
+                            <a
+                              href={job.publishedUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex min-h-8 items-center gap-1 text-xs font-bold underline decoration-2 underline-offset-4 whitespace-nowrap"
+                            >
+                              <span>Open post</span>
+                              <ExternalLink className="size-3" aria-hidden="true" />
+                            </a>
+                            {job.platform === "TIKTOK" && (
+                              <TikTokUrlButton
+                                jobId={job.id}
+                                videoTitle={job.displayTitle}
+                                initialUrl={job.publishedUrl}
+                                mode="edit"
+                              />
+                            )}
+                          </>
                         ) : job.platform === "TIKTOK" && job.status === "PUBLISHED" ? (
                           <TikTokUrlButton jobId={job.id} videoTitle={job.displayTitle} />
                         ) : null}
+
+                        {job.status === "FAILED" && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="neutral"
+                            disabled={retryingRowId === job.id}
+                            onClick={() => handleRetryRow(job)}
+                            className="cursor-pointer font-bold"
+                          >
+                            <RotateCcw className="size-3" aria-hidden="true" />
+                            <span>{retryingRowId === job.id ? "Retrying…" : "Retry"}</span>
+                          </Button>
+                        )}
 
                         {canRemoteEdit && (
                           <RemoteMetadataButton
@@ -1034,6 +1134,7 @@ export function HistoryClient({
 
                         {!job.publishedUrl &&
                           !(job.platform === "TIKTOK" && job.status === "PUBLISHED") &&
+                          job.status !== "FAILED" &&
                           !canRemoteEdit && (
                             <span className="text-xs text-muted-foreground">-</span>
                           )}
@@ -1045,6 +1146,13 @@ export function HistoryClient({
               </TableBody>
             </Table>
           </div>
+          {typeof totalCount === "number" && totalCount > jobs.length && (
+            <div className="border-t-2 border-border bg-background/50 px-4 py-2 text-xs text-muted-foreground">
+              Showing latest <span className="tabular-num font-mono font-bold text-foreground">{jobs.length}</span> of{" "}
+              <span className="tabular-num font-mono font-bold text-foreground">{totalCount}</span> history records.
+            </div>
+          )}
+          </>
         )}
       </section>
 
@@ -1070,6 +1178,12 @@ export function HistoryClient({
                 changedFields: kitDiff?.changedFields ?? [],
                 titleDiff: kitDiff?.title.changed
                   ? { before: kitDiff.title.before, after: kitDiff.title.after }
+                  : null,
+                captionDiff: kitDiff?.caption.changed
+                  ? { before: kitDiff.caption.before, after: kitDiff.caption.after }
+                  : null,
+                tagsDiff: kitDiff?.tags.changed
+                  ? { before: kitDiff.tags.before, after: kitDiff.tags.after }
                   : null,
                 status: "pending",
               }));
@@ -1156,7 +1270,23 @@ export function HistoryClient({
                           </div>
                         )}
 
-                        {!item.titleDiff && item.changedFields.length > 0 && item.status === "pending" && (
+                        {(item.captionDiff || item.tagsDiff) && (
+                          <details className="rounded-base border border-border bg-secondary-background/40 px-2.5 py-1.5">
+                            <summary className="cursor-pointer text-[11px] font-bold text-foreground">
+                              Preview {[item.captionDiff ? "description" : null, item.tagsDiff ? "tags" : null].filter(Boolean).join(" & ")} changes
+                            </summary>
+                            <div className="pt-2">
+                              <MetadataDiffBlocks
+                                beforeLabel="Live now"
+                                afterLabel="New draft"
+                                caption={item.captionDiff}
+                                tags={item.tagsDiff}
+                              />
+                            </div>
+                          </details>
+                        )}
+
+                        {!item.titleDiff && !item.captionDiff && !item.tagsDiff && item.changedFields.length > 0 && item.status === "pending" && (
                           <p className="text-[11px] text-muted-foreground">
                             Will update: {item.changedFields.join(", ")}
                           </p>

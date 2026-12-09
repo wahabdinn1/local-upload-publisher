@@ -12,6 +12,8 @@ import {
   parseInstagramMediaMetrics,
   parseTikTokVideoMetrics,
   parseYouTubeVideoStatistics,
+  resolveTrendBucketKey,
+  sliceAnalyticsJobsForDateRange,
   toJakartaDateKey,
 } from "./metrics";
 
@@ -252,6 +254,10 @@ test("groupDailySeriesByGranularity rolls up cumulative snapshots into daily, we
   assert.equal(monthly[1].bucketKey, "2026-12");
   assert.equal(monthly[1].label, "Dec 2026");
   assert.equal(monthly[1].views, 1500);
+
+  assert.equal(resolveTrendBucketKey("2026-11-27", "daily"), "2026-11-27");
+  assert.equal(resolveTrendBucketKey("2026-11-27", "weekly"), "2026-11-23");
+  assert.equal(resolveTrendBucketKey("2026-11-27", "monthly"), "2026-11");
 });
 
 test("buildVideoComparisonDataset builds per-platform comparison points across views, likes, comments, and engagementRate", () => {
@@ -308,6 +314,66 @@ test("buildVideoComparisonDataset builds per-platform comparison points across v
   const byEng = buildVideoComparisonDataset(summary.videoLeaderboard, ["v1"], "engagementRate");
   assert.equal(byEng[0].YOUTUBE, 11); // (50+5)/500 = 11%
   assert.equal(byEng[0].INSTAGRAM, 15); // (20+4+2+4)/200 = 15%
+  assert.equal(byEng[0].publishedPlatforms.YOUTUBE, true);
+  assert.equal(byEng[0].publishedPlatforms.FACEBOOK, false);
+});
+
+test("sliceAnalyticsJobsForDateRange computes period deltas against pre-cutoff baseline", () => {
+  const jobs = [
+    {
+      jobId: "j-old",
+      videoId: "v-old",
+      videoLabel: "ep01",
+      videoTitle: "Episode 1",
+      thumbnail9x16Path: null,
+      platform: "YOUTUBE" as const,
+      publishedUrl: null,
+      publishedAtIso: "2026-11-01T08:00:00.000Z",
+      snapshots: [
+        { dateKey: "2026-11-10", views: 1000, likes: 50, comments: 5, shares: 0, saves: 0, reach: 0 },
+        { dateKey: "2026-11-24", views: 1400, likes: 70, comments: 8, shares: 0, saves: 0, reach: 0 },
+        { dateKey: "2026-11-28", views: 1750, likes: 90, comments: 11, shares: 0, saves: 0, reach: 0 },
+      ],
+    },
+    {
+      jobId: "j-new",
+      videoId: "v-new",
+      videoLabel: "ep02",
+      videoTitle: "Episode 2",
+      thumbnail9x16Path: null,
+      platform: "YOUTUBE" as const,
+      publishedUrl: null,
+      publishedAtIso: "2026-11-26T08:00:00.000Z",
+      snapshots: [
+        { dateKey: "2026-11-28", views: 300, likes: 20, comments: 2, shares: 0, saves: 0, reach: 0 },
+      ],
+    },
+  ];
+
+  // Cutoff 2026-11-25 -> baseline for j-old is 2026-11-24 (1400 views), j-new has no pre-cutoff baseline (0)
+  const sliced = sliceAnalyticsJobsForDateRange(jobs, "2026-11-25");
+  const summary = aggregateAnalyticsDashboard(sliced, Date.parse("2026-11-28T08:00:00.000Z"), {
+    windowDays: 7,
+  });
+
+  // Period gain: j-old gained 350 views (1750 - 1400), j-new gained 300 views -> 650 total
+  assert.equal(summary.totals.views, 650);
+  assert.equal(summary.totals.likes, 40);
+  assert.equal(summary.totals.comments, 5);
+
+  // Older video viewsPerDay divides by capped windowDays (7), not lifetime 27 days
+  const oldRow = summary.videoLeaderboard.find((r) => r.videoId === "v-old")!;
+  assert.equal(oldRow.totalViews, 350);
+  assert.equal(oldRow.viewsPerDay, 50);
+
+  // Newer video (2 days old < 7) divides by actual age (2 days)
+  const newRow = summary.videoLeaderboard.find((r) => r.videoId === "v-new")!;
+  assert.equal(newRow.totalViews, 300);
+  assert.equal(newRow.viewsPerDay, 150);
+
+  // ALL range (null cutoff) preserves cumulative lifetime totals
+  const lifetime = aggregateAnalyticsDashboard(sliceAnalyticsJobsForDateRange(jobs, null));
+  assert.equal(lifetime.totals.views, 2050);
 });
 
 test("parseTikTokVideoMetrics and extractTikTokVideoId handle Display API v2 responses and URLs", () => {

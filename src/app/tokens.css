@@ -1,4 +1,4 @@
-/* Neobrutalism Light Mode (Yellow Palette — Default) */
+/* Neobrutalism Light Mode (Yellow Palette, Default) */
 :root {
   color-scheme: light;
   --background: hsl(54, 92%, 88%);
@@ -15,8 +15,8 @@
   --muted-foreground: oklch(28% 0.01 85);
   --accent: hsl(50, 95%, 74%);
   --accent-foreground: var(--main-foreground);
-  --destructive: #ff4d50;
-  --destructive-foreground: var(--main-foreground);
+  --destructive: #c81e22;
+  --destructive-foreground: oklch(99% 0.005 85);
 
   --chart-1: #facc00;
   --chart-2: #ff8c00;
@@ -25,7 +25,7 @@
   --chart-5: #0099ff;
   --chart-active-dot: var(--main-foreground);
 
-  /* Bold Neobrutalism Semantic & Brand Fills (Light — Warm Obsidian Ink >= 7:1) */
+  /* Bold Neobrutalism Semantic & Brand Fills (Light: Warm Obsidian Ink >= 7:1) */
   --status-success-bg: #7bf1a8;
   --status-success-fg: var(--main-foreground);
   --status-warning-bg: #ffd230;
@@ -62,7 +62,7 @@
   --muted-foreground: oklch(78% 0.012 85);
   --accent: oklch(33% 0.02 85);
   --accent-foreground: oklch(96% 0.008 85);
-  --destructive: #ff6b6e;
+  --destructive: #ff7a7d;
   --destructive-foreground: var(--main-foreground);
 
   --chart-1: #facc00;
@@ -72,7 +72,7 @@
   --chart-5: #0099ff;
   --chart-active-dot: var(--foreground);
 
-  /* Bold Neobrutalism Semantic & Brand Fills (Dark — Warm Obsidian Ink on Vivid Tiles) */
+  /* Bold Neobrutalism Semantic & Brand Fills (Dark: Warm Obsidian Ink on Vivid Tiles) */
   --status-success-bg: #4ade80;
   --status-success-fg: var(--main-foreground);
   --status-warning-bg: #facc00;

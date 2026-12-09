@@ -18,12 +18,14 @@ import {
 } from "./metrics";
 
 export async function loadPublishedAnalyticsJobs(): Promise<AnalyticsJobInput[]> {
+  const snapshotCutoff = toJakartaDateKey(new Date(Date.now() - 365 * 24 * 60 * 60 * 1000));
   const publishedJobs = await prisma.publishJob.findMany({
     where: {
       status: "PUBLISHED",
       platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"] },
     },
     orderBy: { scheduledAtUtc: "desc" },
+    take: 500,
     include: {
       video: {
         select: {
@@ -37,6 +39,7 @@ export async function loadPublishedAnalyticsJobs(): Promise<AnalyticsJobInput[]>
         },
       },
       metricSnapshots: {
+        where: { dateKey: { gte: snapshotCutoff } },
         orderBy: { dateKey: "asc" },
       },
     },
@@ -128,6 +131,7 @@ function isMetaPermissionError(
 
 export async function syncAllPublishedMetrics(opts?: {
   now?: Date;
+  videoId?: string;
 }): Promise<AnalyticsSyncResult> {
   const now = opts?.now ?? new Date();
   const dateKey = toJakartaDateKey(now);
@@ -136,6 +140,7 @@ export async function syncAllPublishedMetrics(opts?: {
   const jobs = await prisma.publishJob.findMany({
     where: {
       status: "PUBLISHED",
+      ...(opts?.videoId ? { videoId: opts.videoId } : {}),
       OR: [{ remotePostId: { not: null } }, { publishedUrl: { not: null } }],
       platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"] },
     },
@@ -160,7 +165,9 @@ export async function syncAllPublishedMetrics(opts?: {
   };
 
   if (jobs.length === 0) {
-    await saveSyncSettings(now, false);
+    if (!opts?.videoId) {
+      await saveSyncSettings(now, false);
+    }
     return result;
   }
 
@@ -526,7 +533,17 @@ export async function syncAllPublishedMetrics(opts?: {
     }
   }
 
-  await saveSyncSettings(now, result.instagramInsightsLimited);
+  if (!opts?.videoId || igJobs.length > 0) {
+    await saveSyncSettings(now, result.instagramInsightsLimited);
+  } else {
+    await prisma.appSetting
+      .upsert({
+        where: { key: "analytics.lastSyncedAt" },
+        create: { key: "analytics.lastSyncedAt", value: now.toISOString() },
+        update: { value: now.toISOString() },
+      })
+      .catch(() => null);
+  }
   return result;
 }
 

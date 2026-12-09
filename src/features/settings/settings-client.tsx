@@ -31,17 +31,40 @@ const YOUTUBE_CATEGORY_LABELS: Record<string, string> = {
 
 export function SettingsClient({
   initialSettings,
+  initialWorkerOnline = true,
   hubzProjectsRoot,
   mediaRoot,
 }: {
   initialSettings: Record<string, string>;
+  initialWorkerOnline?: boolean;
   hubzProjectsRoot: string;
   mediaRoot: string;
 }) {
   const [settings, setSettings] = useState(initialSettings);
+  const [savedDefaults, setSavedDefaults] = useState({
+    defaultYoutubeCategoryId: initialSettings.defaultYoutubeCategoryId ?? "27",
+    publicMediaBaseUrl: initialSettings.publicMediaBaseUrl ?? "",
+  });
+  const [workerOnline, setWorkerOnline] = useState(initialWorkerOnline);
   const [saving, setSaving] = useState(false);
+  const [defaultsError, setDefaultsError] = useState<string | null>(null);
   const [togglingTunnel, setTogglingTunnel] = useState(false);
   const [togglingWatcher, setTogglingWatcher] = useState(false);
+
+  const isDefaultsDirty =
+    (settings.defaultYoutubeCategoryId ?? "27") !== savedDefaults.defaultYoutubeCategoryId ||
+    (settings.publicMediaBaseUrl ?? "").trim() !== savedDefaults.publicMediaBaseUrl.trim();
+
+  useEffect(() => {
+    function handleWorkerStatus(event: Event) {
+      const custom = event as CustomEvent<{ workerOnline?: boolean }>;
+      if (typeof custom.detail?.workerOnline === "boolean") {
+        setWorkerOnline(custom.detail.workerOnline);
+      }
+    }
+    window.addEventListener("hubz:worker-status", handleWorkerStatus);
+    return () => window.removeEventListener("hubz:worker-status", handleWorkerStatus);
+  }, []);
 
   const tunnelEnabled = settings.enableInstagramTunnel === "true";
   const tunnelStatus = settings["worker.tunnelStatus"] ?? (tunnelEnabled ? "STARTING" : "OFF");
@@ -51,13 +74,25 @@ export function SettingsClient({
   const autoImportLastScanAt = settings["worker.autoImportLastScanAt"] ?? "";
   const autoImportLastSlugs = settings["worker.autoImportLastImportedSlugs"] ?? "";
 
-  // Auto-poll live tunnel URL while worker is starting cloudflared
+  // Auto-poll live tunnel URL while worker is starting cloudflared (bounded to 12 polls / ~30s, pauses when hidden)
   useEffect(() => {
-    if (!tunnelEnabled || tunnelStatus === "ONLINE" || tunnelStatus === "CUSTOM_URL") {
+    if (
+      !tunnelEnabled ||
+      tunnelStatus === "ONLINE" ||
+      tunnelStatus === "CUSTOM_URL" ||
+      tunnelStatus.startsWith("ERROR:")
+    ) {
       return;
     }
     let cancelled = false;
+    let attempts = 0;
     const timer = window.setInterval(async () => {
+      if (document.visibilityState !== "visible") return;
+      attempts += 1;
+      if (attempts > 12) {
+        window.clearInterval(timer);
+        return;
+      }
       try {
         const res = await fetch("/api/settings", { cache: "no-store" });
         if (!res.ok || cancelled) return;
@@ -80,6 +115,11 @@ export function SettingsClient({
 
   async function handleToggleTunnel(nextChecked: boolean) {
     const nextVal = nextChecked ? "true" : "false";
+    const previous = {
+      enableInstagramTunnel: settings.enableInstagramTunnel,
+      "worker.tunnelStatus": settings["worker.tunnelStatus"],
+      "worker.activeTunnelUrl": settings["worker.activeTunnelUrl"],
+    };
     setTogglingTunnel(true);
     setSettings((prev) => ({
       ...prev,
@@ -93,15 +133,22 @@ export function SettingsClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enableInstagramTunnel: nextVal }),
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        toast.error("Failed to update Instagram tunnel setting.");
+        setSettings((prev) => ({ ...prev, ...previous }));
+        toast.error(data.error ?? "Failed to update Instagram tunnel setting.");
         return;
       }
       toast.success(
         nextChecked
-          ? "Cloudflare Quick Tunnel enabled. Local worker will bring it online within ~5 seconds."
+          ? workerOnline
+            ? "Cloudflare Quick Tunnel enabled. Local worker will bring it online within ~5 seconds."
+            : "Cloudflare Quick Tunnel enabled. Start the local worker to bring it online."
           : "Cloudflare Quick Tunnel disabled. Instagram will use direct rupload."
       );
+    } catch {
+      setSettings((prev) => ({ ...prev, ...previous }));
+      toast.error("Network error while updating Instagram tunnel setting.");
     } finally {
       setTogglingTunnel(false);
     }
@@ -109,6 +156,7 @@ export function SettingsClient({
 
   async function handleToggleAutoImport(nextChecked: boolean) {
     const nextVal = nextChecked ? "true" : "false";
+    const prevVal = settings.enableAutoImportWatcher;
     setTogglingWatcher(true);
     setSettings((prev) => ({ ...prev, enableAutoImportWatcher: nextVal }));
     try {
@@ -117,15 +165,22 @@ export function SettingsClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enableAutoImportWatcher: nextVal }),
       });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        toast.error("Failed to update folder watcher setting.");
+        setSettings((prev) => ({ ...prev, enableAutoImportWatcher: prevVal }));
+        toast.error(data.error ?? "Failed to update folder watcher setting.");
         return;
       }
       toast.success(
         nextChecked
-          ? "Auto-Import Folder Watcher enabled. New rendered projects will import into Library automatically."
+          ? workerOnline
+            ? "Auto-Import Folder Watcher enabled. New rendered projects will import into Library automatically."
+            : "Auto-Import Folder Watcher enabled. Start the local worker to begin scanning."
           : "Auto-Import Folder Watcher paused."
       );
+    } catch {
+      setSettings((prev) => ({ ...prev, enableAutoImportWatcher: prevVal }));
+      toast.error("Network error while updating folder watcher setting.");
     } finally {
       setTogglingWatcher(false);
     }
@@ -134,32 +189,50 @@ export function SettingsClient({
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
+    setDefaultsError(null);
     try {
       const res = await fetch("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           defaultYoutubeCategoryId: settings.defaultYoutubeCategoryId,
-          enableInstagramTunnel: settings.enableInstagramTunnel,
-          enableAutoImportWatcher: settings.enableAutoImportWatcher,
           publicMediaBaseUrl: settings.publicMediaBaseUrl,
         }),
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        settings?: Record<string, string>;
+        error?: string;
+      };
       if (!res.ok) {
-        toast.error("Failed to save settings.");
+        const msg = data.error ?? "Failed to save settings.";
+        setDefaultsError(msg);
+        toast.error(msg);
         return;
       }
-      const data = (await res.json()) as { settings?: Record<string, string> };
-      if (data.settings) setSettings(data.settings);
-      toast.success("Runtime settings saved.");
+      if (data.settings) {
+        setSettings(data.settings);
+        setSavedDefaults({
+          defaultYoutubeCategoryId: data.settings.defaultYoutubeCategoryId ?? "27",
+          publicMediaBaseUrl: data.settings.publicMediaBaseUrl ?? "",
+        });
+      }
+      toast.success("Publishing defaults saved.");
+    } catch {
+      const msg = "Network error while saving settings.";
+      setDefaultsError(msg);
+      toast.error(msg);
     } finally {
       setSaving(false);
     }
   }
 
   async function copyUrl(url: string) {
-    await navigator.clipboard.writeText(url);
-    toast.success("Tunnel URL copied to clipboard.");
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.success("Tunnel URL copied to clipboard.");
+    } catch {
+      toast.error("Could not copy tunnel URL to clipboard.");
+    }
   }
 
   const tunnelBadge =
@@ -243,6 +316,12 @@ export function SettingsClient({
                   {tunnelStatus}
                 </p>
               )}
+
+              {tunnelEnabled && !workerOnline && (
+                <p className="pill-warning rounded-base px-3 py-2 font-bold">
+                  Local worker is currently standby. Start the worker to bring the tunnel online.
+                </p>
+              )}
             </div>
           </section>
 
@@ -279,6 +358,12 @@ export function SettingsClient({
                   </span>
                 </span>
               </label>
+
+              {autoImportEnabled && !workerOnline && (
+                <p className="pill-warning rounded-base px-3 py-2 font-bold">
+                  Local worker is currently standby. Start the worker so folder scanning runs.
+                </p>
+              )}
 
               {autoImportLastScanAt && (
                 <div className="space-y-1 border-t-2 border-border pt-3 text-muted-foreground">
@@ -366,14 +451,30 @@ export function SettingsClient({
                 type="url"
                 placeholder="https://media.yourdomain.com"
                 value={settings.publicMediaBaseUrl}
-                onChange={(e) =>
-                  setSettings({ ...settings, publicMediaBaseUrl: e.target.value })
-                }
+                aria-invalid={Boolean(defaultsError)}
+                aria-describedby={defaultsError ? "settings-media-url-error" : undefined}
+                onChange={(e) => {
+                  if (defaultsError) setDefaultsError(null);
+                  setSettings({ ...settings, publicMediaBaseUrl: e.target.value });
+                }}
               />
+              {defaultsError && (
+                <p
+                  id="settings-media-url-error"
+                  role="alert"
+                  className="text-xs font-bold text-destructive"
+                >
+                  {defaultsError}
+                </p>
+              )}
             </div>
 
             <div className="pt-1">
-              <Button type="submit" disabled={saving} className="cursor-pointer font-bold">
+              <Button
+                type="submit"
+                disabled={saving || !isDefaultsDirty}
+                className="cursor-pointer font-bold"
+              >
                 <Save className="size-4" aria-hidden="true" />
                 <span>{saving ? "Saving…" : "Save settings"}</span>
               </Button>

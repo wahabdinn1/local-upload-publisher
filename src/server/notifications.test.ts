@@ -14,6 +14,7 @@ test("buildActionableNotifications returns empty when all signals are clear", ()
   });
 
   assert.equal(result.totalCount, 0);
+  assert.equal(result.workerOnline, true);
   assert.deepEqual(result.items, []);
 });
 
@@ -63,5 +64,6 @@ test("buildActionableNotifications ignores standby worker when queue is empty", 
   });
 
   assert.equal(result.totalCount, 0);
+  assert.equal(result.workerOnline, false);
   assert.equal(result.items.length, 0);
 });

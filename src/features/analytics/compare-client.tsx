@@ -1,11 +1,12 @@
 "use client";
 
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { toast } from "sonner";
 import {
   ArrowLeft,
   ArrowUpRight,
+  Copy,
   Film,
   GitCompareArrows,
   Search,
@@ -34,8 +35,10 @@ import {
   buildVideoComparisonDataset,
   type CompareMetricKey,
   formatCompactNumber,
+  sliceAnalyticsJobsForDateRange,
   toJakartaDateKey,
   type VideoComparisonPoint,
+  type VideoLeaderboardRow,
 } from "@/server/analytics/metrics";
 
 type PlatformFilter = "ALL" | AnalyticsPlatform;
@@ -81,6 +84,12 @@ function formatCompareValue(value: number, metric: CompareMetricKey): string {
   return formatCompactNumber(value);
 }
 
+function getRowCompareMetricValue(row: VideoLeaderboardRow, metric: CompareMetricKey): number {
+  if (metric === "likes") return row.totalLikes;
+  if (metric === "comments") return row.totalComments;
+  if (metric === "engagementRate") return row.engagementRate;
+  return row.totalViews;
+}
 function getCutoffDateKey(range: DateRangeFilter): string | null {
   if (range === "ALL") return null;
   const days = range === "7d" ? 7 : 30;
@@ -92,13 +101,17 @@ const CompareBarChartCard = memo(function CompareBarChartCard({
   comparisonDataset,
   platformFilter,
   compareMetric,
+  dateRange,
   visiblePlatforms,
 }: {
   comparisonDataset: VideoComparisonPoint[];
   platformFilter: PlatformFilter;
   compareMetric: CompareMetricKey;
+  dateRange: DateRangeFilter;
   visiblePlatforms: readonly AnalyticsPlatform[];
 }) {
+  const rangeLabel =
+    dateRange === "7d" ? "last 7d growth" : dateRange === "30d" ? "last 30d growth" : "all-time";
   return (
     <div className="neo-card neo-enter neo-delay-1 p-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -109,7 +122,7 @@ const CompareBarChartCard = memo(function CompareBarChartCard({
               : `${PLATFORM_LABELS[platformFilter]} comparison (${comparisonDataset.length} videos)`}
           </h2>
           <p className="text-xs text-muted-foreground">
-            Comparing {COMPARE_METRIC_TABS.find((t) => t.id === compareMetric)?.label}
+            Comparing {COMPARE_METRIC_TABS.find((t) => t.id === compareMetric)?.label} ({rangeLabel})
             {platformFilter === "ALL"
               ? " across YouTube, Facebook, Instagram, and TikTok"
               : ` on ${PLATFORM_LABELS[platformFilter]} only`}
@@ -127,13 +140,13 @@ const CompareBarChartCard = memo(function CompareBarChartCard({
           <CartesianGrid vertical={false} />
           <XAxis
             dataKey="shortTitle"
-            interval={0}
+            interval="preserveStartEnd"
             tickLine={false}
             tickMargin={10}
             axisLine={false}
             tick={{ fill: "var(--foreground)", fontSize: 11, fontWeight: 700 }}
             tickFormatter={(v: string) =>
-              v.length > 14 ? `${v.slice(0, 13).trimEnd()}…` : v
+              v.length > 11 ? `${v.slice(0, 10).trimEnd()}…` : v
             }
           />
           <YAxis
@@ -198,23 +211,22 @@ export function VideoCompareClient({
 
   const filteredJobs = useMemo(() => {
     const cutoffKey = getCutoffDateKey(dateRange);
-    return initialJobs
-      .filter((job) => platformFilter === "ALL" || job.platform === platformFilter)
-      .map((job) => ({
-        ...job,
-        snapshots: cutoffKey
-          ? job.snapshots.filter((snap) => snap.dateKey >= cutoffKey)
-          : job.snapshots,
-      }));
+    const byPlatform = initialJobs.filter(
+      (job) => platformFilter === "ALL" || job.platform === platformFilter
+    );
+    return sliceAnalyticsJobsForDateRange(byPlatform, cutoffKey);
   }, [initialJobs, platformFilter, dateRange]);
 
+  const windowDays = dateRange === "7d" ? 7 : dateRange === "30d" ? 30 : null;
+
   const summary = useMemo(
-    () => aggregateAnalyticsDashboard(filteredJobs),
-    [filteredJobs]
+    () => aggregateAnalyticsDashboard(filteredJobs, undefined, { windowDays }),
+    [filteredJobs, windowDays]
   );
 
   const [selectedIds, setSelectedIds] = useState<string[]>(() => {
-    const initialSummary = aggregateAnalyticsDashboard(initialJobs);
+    const initialSliced = sliceAnalyticsJobsForDateRange(initialJobs, getCutoffDateKey("30d"));
+    const initialSummary = aggregateAnalyticsDashboard(initialSliced, undefined, { windowDays: 30 });
     const validPre = initialSelectedIds.filter((id) =>
       initialSummary.videoLeaderboard.some((row) => row.videoId === id)
     );
@@ -226,8 +238,29 @@ export function VideoCompareClient({
 
   const activeSelectedIds = useMemo(() => {
     const available = new Set(summary.videoLeaderboard.map((r) => r.videoId));
-    return selectedIds.filter((id) => available.has(id));
+    return selectedIds.filter((id) => available.has(id)).slice(0, 4);
   }, [selectedIds, summary.videoLeaderboard]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (activeSelectedIds.length > 0) {
+      params.set("videos", activeSelectedIds.join(","));
+    } else {
+      params.delete("videos");
+    }
+    const qs = params.toString();
+    const nextUrl = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+    window.history.replaceState(null, "", nextUrl);
+  }, [activeSelectedIds]);
+
+  async function handleCopyCompareLink() {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      toast.success("Comparison link copied to clipboard.");
+    } catch {
+      toast.error("Could not copy comparison link.");
+    }
+  }
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -255,20 +288,27 @@ export function VideoCompareClient({
   );
 
   function toggleVideo(videoId: string) {
+    const available = new Set(summary.videoLeaderboard.map((r) => r.videoId));
     setSelectedIds((prev) => {
-      if (prev.includes(videoId)) {
-        return prev.filter((id) => id !== videoId);
+      const pruned = prev.filter((id) => available.has(id));
+      if (pruned.includes(videoId)) {
+        return pruned.filter((id) => id !== videoId);
       }
-      if (activeSelectedIds.length >= 4) {
+      if (pruned.length >= 4) {
         toast.info("Select up to 4 videos at a time to compare.");
-        return prev;
+        return pruned;
       }
-      return [...prev, videoId];
+      return [...pruned, videoId];
     });
   }
 
   function pickTop4() {
-    setSelectedIds(summary.videoLeaderboard.slice(0, 4).map((r) => r.videoId));
+    const sorted = [...summary.videoLeaderboard].sort(
+      (a, b) =>
+        getRowCompareMetricValue(b, compareMetric) -
+          getRowCompareMetricValue(a, compareMetric) || b.totalViews - a.totalViews
+    );
+    setSelectedIds(sorted.slice(0, 4).map((r) => r.videoId));
   }
 
   function pickLatest4() {
@@ -282,19 +322,21 @@ export function VideoCompareClient({
   function handleSelectPlatform(next: PlatformFilter) {
     setPlatformFilter(next);
     const cutoffKey = getCutoffDateKey(dateRange);
-    const nextJobs = initialJobs
-      .filter((job) => next === "ALL" || job.platform === next)
-      .map((job) => ({
-        ...job,
-        snapshots: cutoffKey
-          ? job.snapshots.filter((snap) => snap.dateKey >= cutoffKey)
-          : job.snapshots,
-      }));
-    const nextLeaderboard = aggregateAnalyticsDashboard(nextJobs).videoLeaderboard;
+    const nextJobs = sliceAnalyticsJobsForDateRange(
+      initialJobs.filter((job) => next === "ALL" || job.platform === next),
+      cutoffKey
+    );
+    const nextLeaderboard = aggregateAnalyticsDashboard(nextJobs, undefined, {
+      windowDays,
+    }).videoLeaderboard;
     const available = new Set(nextLeaderboard.map((r) => r.videoId));
-    const kept = selectedIds.filter((id) => available.has(id));
+    const kept = selectedIds.filter((id) => available.has(id)).slice(0, 4);
     if (kept.length < 2 && nextLeaderboard.length >= 2) {
-      setSelectedIds(nextLeaderboard.slice(0, Math.min(4, nextLeaderboard.length)).map((r) => r.videoId));
+      setSelectedIds(
+        nextLeaderboard.slice(0, Math.min(4, nextLeaderboard.length)).map((r) => r.videoId)
+      );
+    } else {
+      setSelectedIds(kept);
     }
   }
 
@@ -351,11 +393,24 @@ export function VideoCompareClient({
           <span>Back to analytics</span>
         </Button>
 
-        <div
-          role="tablist"
-          aria-label="Filter comparison date range"
-          className="inline-flex max-w-full overflow-x-auto rounded-base border-2 border-border bg-secondary-background p-1 gap-1 shadow-shadow"
-        >
+        <div className="flex flex-wrap items-center gap-2">
+          {activeSelectedIds.length >= 2 && (
+            <Button
+              type="button"
+              variant="neutral"
+              size="sm"
+              onClick={handleCopyCompareLink}
+              className="cursor-pointer font-bold"
+            >
+              <Copy className="size-3.5" aria-hidden="true" />
+              <span>Copy link</span>
+            </Button>
+          )}
+          <div
+            role="tablist"
+            aria-label="Filter comparison date range"
+            className="inline-flex max-w-full overflow-x-auto rounded-base border-2 border-border bg-secondary-background p-1 gap-1 shadow-shadow"
+          >
           {RANGE_TABS.map((tab) => {
             const active = dateRange === tab.id;
             return (
@@ -375,6 +430,7 @@ export function VideoCompareClient({
               </button>
             );
           })}
+          </div>
         </div>
       </div>
 
@@ -561,7 +617,10 @@ export function VideoCompareClient({
                               : "Published"}
                         </span>
                         <span className="shrink-0 font-mono font-bold text-foreground">
-                          {formatCompactNumber(row.totalViews)}
+                          {formatCompareValue(
+                            getRowCompareMetricValue(row, compareMetric),
+                            compareMetric
+                          )}
                         </span>
                       </div>
                     </div>
@@ -583,7 +642,7 @@ export function VideoCompareClient({
                       platformFilter === "ALL" ? "" : ` on ${PLATFORM_LABELS[platformFilter]}`
                     }`
                   : comparisonDataset.length === 0
-                    ? "Pick 2 to 4 videos on the left"
+                    ? "Pick 2 to 4 videos to compare"
                     : "Pick at least 1 more video to compare"}
               </h2>
               <p className="max-w-[44ch] text-xs text-muted-foreground">
@@ -619,6 +678,7 @@ export function VideoCompareClient({
                 comparisonDataset={comparisonDataset}
                 platformFilter={platformFilter}
                 compareMetric={compareMetric}
+                dateRange={dateRange}
                 visiblePlatforms={visiblePlatforms}
               />
 
@@ -631,7 +691,7 @@ export function VideoCompareClient({
                   return (
                     <article
                       key={item.videoId}
-                      className={`neo-card neo-enter neo-delay-${Math.min(idx + 1, 4)} p-4 space-y-3.5 text-xs`}
+                      className={`neo-card neo-enter neo-delay-${Math.min(idx + 1, 4)} min-w-0 p-4 space-y-3.5 text-xs`}
                     >
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-center gap-3 min-w-0">
@@ -677,29 +737,37 @@ export function VideoCompareClient({
                       </div>
 
                       {platformFilter === "ALL" ? (
-                        <div className="grid grid-cols-4 gap-2 rounded-base border-2 border-border bg-background p-2.5">
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-base border-2 border-border bg-background p-2.5">
                           <div>
                             <div className="text-[11px] font-bold text-muted-foreground">YT</div>
                             <div className="tabular-num font-mono text-sm font-bold text-foreground">
-                              {formatCompareValue(item.YOUTUBE, compareMetric)}
+                              {item.publishedPlatforms.YOUTUBE
+                                ? formatCompareValue(item.YOUTUBE, compareMetric)
+                                : "-"}
                             </div>
                           </div>
                           <div>
                             <div className="text-[11px] font-bold text-muted-foreground">FB</div>
                             <div className="tabular-num font-mono text-sm font-bold text-foreground">
-                              {formatCompareValue(item.FACEBOOK, compareMetric)}
+                              {item.publishedPlatforms.FACEBOOK
+                                ? formatCompareValue(item.FACEBOOK, compareMetric)
+                                : "-"}
                             </div>
                           </div>
                           <div>
                             <div className="text-[11px] font-bold text-muted-foreground">IG</div>
                             <div className="tabular-num font-mono text-sm font-bold text-foreground">
-                              {formatCompareValue(item.INSTAGRAM, compareMetric)}
+                              {item.publishedPlatforms.INSTAGRAM
+                                ? formatCompareValue(item.INSTAGRAM, compareMetric)
+                                : "-"}
                             </div>
                           </div>
                           <div>
                             <div className="text-[11px] font-bold text-muted-foreground">TT</div>
                             <div className="tabular-num font-mono text-sm font-bold text-foreground">
-                              {formatCompareValue(item.TIKTOK, compareMetric)}
+                              {item.publishedPlatforms.TIKTOK
+                                ? formatCompareValue(item.TIKTOK, compareMetric)
+                                : "-"}
                             </div>
                           </div>
                         </div>
@@ -707,13 +775,15 @@ export function VideoCompareClient({
                         <div className="flex items-center justify-between gap-2 rounded-base border-2 border-border bg-background px-3 py-2">
                           <PlatformBadge platform={platformFilter} />
                           <span className="tabular-num font-mono text-base font-bold text-foreground">
-                            {formatCompareValue(item[platformFilter], compareMetric)}
+                            {item.publishedPlatforms[platformFilter]
+                              ? formatCompareValue(item[platformFilter], compareMetric)
+                              : "-"}
                           </span>
                         </div>
                       )}
 
                       {full && (
-                        <dl className="grid grid-cols-4 gap-2 border-t-2 border-border pt-2.5">
+                        <dl className="grid grid-cols-2 sm:grid-cols-4 gap-2 border-t-2 border-border pt-2.5">
                           <div>
                             <dt className="text-[11px] text-muted-foreground">Views</dt>
                             <dd className="tabular-num font-mono font-bold text-foreground">

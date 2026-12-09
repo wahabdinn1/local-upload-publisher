@@ -11,6 +11,17 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   publicMediaBaseUrl: "",
 };
 
+const READABLE_SETTINGS_KEYS = [
+  "defaultYoutubeCategoryId",
+  "enableInstagramTunnel",
+  "enableAutoImportWatcher",
+  "publicMediaBaseUrl",
+  "worker.tunnelStatus",
+  "worker.activeTunnelUrl",
+  "worker.autoImportLastScanAt",
+  "worker.autoImportLastImportedSlugs",
+];
+
 const updateSettingsSchema = z.object({
   defaultYoutubeCategoryId: z.string().min(1).optional(),
   enableInstagramTunnel: z.enum(["true", "false"]).optional(),
@@ -24,15 +35,22 @@ const updateSettingsSchema = z.object({
     .optional(),
 });
 
-export async function GET() {
-  const denied = await requireApiAuth();
-  if (denied) return denied;
-
-  const rows = await prisma.appSetting.findMany();
+async function loadReadableSettings(): Promise<Record<string, string>> {
+  const rows = await prisma.appSetting.findMany({
+    where: { key: { in: READABLE_SETTINGS_KEYS } },
+  });
   const settings = { ...DEFAULT_SETTINGS };
   for (const row of rows) {
     settings[row.key] = row.value;
   }
+  return settings;
+}
+
+export async function GET() {
+  const denied = await requireApiAuth();
+  if (denied) return denied;
+
+  const settings = await loadReadableSettings();
   return NextResponse.json({ settings });
 }
 
@@ -64,10 +82,6 @@ export async function PATCH(request: Request) {
     )
   );
 
-  const rows = await prisma.appSetting.findMany();
-  const settings = { ...DEFAULT_SETTINGS };
-  for (const row of rows) {
-    settings[row.key] = row.value;
-  }
+  const settings = await loadReadableSettings();
   return NextResponse.json({ settings });
 }

@@ -38,6 +38,7 @@ export type NotificationItem = {
 export type ActionableNotificationsPayload = {
   totalCount: number;
   items: NotificationItem[];
+  workerOnline: boolean;
   generatedAt: string;
 };
 
@@ -163,7 +164,7 @@ export function buildActionableNotifications(
   }
 
   const totalCount = items.reduce((sum, item) => sum + item.count, 0);
-  return { totalCount, items, generatedAt: nowIso };
+  return { totalCount, items, workerOnline: signals.workerOnline, generatedAt: nowIso };
 }
 
 function readYouTubeTags(platformOptionsJson: string): string[] {

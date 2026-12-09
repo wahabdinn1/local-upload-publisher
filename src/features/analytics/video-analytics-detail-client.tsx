@@ -9,11 +9,16 @@ import {
   ExternalLink,
   Eye,
   Film,
+  FlaskConical,
+  GitCompareArrows,
   Heart,
+  History,
+  ListChecks,
   MessageSquare,
   Play,
   RefreshCw,
   Send,
+  TrendingDown,
   TrendingUp,
 } from "lucide-react";
 import {
@@ -24,10 +29,14 @@ import {
   CartesianGrid,
   Cell,
   LabelList,
+  ReferenceLine,
   XAxis,
   YAxis,
 } from "recharts";
-import type { VideoDetailPlatformJob } from "@/app/(dashboard)/analytics/[videoId]/page";
+import type {
+  VideoDetailPlatformJob,
+  VideoExperimentEvent,
+} from "@/app/(dashboard)/analytics/[videoId]/page";
 import { PlatformBadge } from "@/components/platform-badge";
 import { PublishStatusBadge } from "@/components/publish-status-badge";
 import { Button } from "@/components/ui/button";
@@ -56,6 +65,7 @@ import {
   computeViewsPerDay,
   formatCompactNumber,
   groupDailySeriesByGranularity,
+  resolveTrendBucketKey,
   type TrendGranularity,
 } from "@/server/analytics/metrics";
 
@@ -110,6 +120,7 @@ export function VideoAnalyticsDetailClient({
   video,
   analyticsJobs,
   platformJobs,
+  experimentEvents = [],
   missingPlatforms,
   lastSyncedAt: initialLastSyncedAt,
 }: {
@@ -130,6 +141,7 @@ export function VideoAnalyticsDetailClient({
   };
   analyticsJobs: AnalyticsJobInput[];
   platformJobs: VideoDetailPlatformJob[];
+  experimentEvents?: VideoExperimentEvent[];
   missingPlatforms: AnalyticsPlatform[];
   lastSyncedAt: string | null;
 }) {
@@ -197,13 +209,45 @@ export function VideoAnalyticsDetailClient({
     return raw;
   }, [groupedTrend]);
 
+  const experimentMarkers = useMemo(() => {
+    if (experimentEvents.length === 0 || groupedTrend.length === 0) return [];
+    const labelByBucket = new Map(groupedTrend.map((p) => [p.bucketKey, p.label]));
+    const byShortDate = new Map<string, string[]>();
+    for (const ev of experimentEvents) {
+      const bucket = resolveTrendBucketKey(ev.dateKey, granularity);
+      const shortDate = labelByBucket.get(bucket);
+      if (!shortDate) continue;
+      const tag =
+        ev.thumbnailVariantLabel ||
+        ev.titleVariantLabel ||
+        (ev.fields.includes("thumbnail")
+          ? "Thumb"
+          : ev.fields.includes("title")
+            ? "Title"
+            : "Edit");
+      const list = byShortDate.get(shortDate) ?? [];
+      if (!list.includes(tag)) list.push(tag);
+      byShortDate.set(shortDate, list);
+    }
+    return Array.from(byShortDate.entries()).map(([shortDate, tags]) => ({
+      shortDate,
+      label: tags.length > 1 ? `${tags[0]} +${tags.length - 1}` : tags[0],
+    }));
+  }, [experimentEvents, groupedTrend, granularity]);
+
   async function handleSyncMetrics() {
     setSyncing(true);
     try {
-      const res = await fetch("/api/analytics/sync", { method: "POST" });
+      const res = await fetch("/api/analytics/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ videoId: video.id }),
+      });
       const data = (await res.json().catch(() => ({}))) as {
         syncedJobs?: number;
+        failedJobs?: number;
         syncedAt?: string;
+        errors?: string[];
         error?: string;
       };
       if (!res.ok) {
@@ -211,8 +255,21 @@ export function VideoAnalyticsDetailClient({
         return;
       }
       if (data.syncedAt) setLastSyncedAt(data.syncedAt);
-      toast.success(`Synced metrics for ${data.syncedJobs ?? 0} published posts.`);
+      const synced = data.syncedJobs ?? 0;
+      const failed = data.failedJobs ?? 0;
+      const firstErr = data.errors?.[0];
+      if (synced === 0 && (failed > 0 || firstErr)) {
+        toast.error(firstErr ?? `Metrics sync failed for ${failed} posts.`);
+      } else if (failed > 0 || (data.errors && data.errors.length > 0)) {
+        toast.warning(
+          `Synced ${synced} posts, ${failed} skipped.${firstErr ? ` ${firstErr}` : ""}`
+        );
+      } else {
+        toast.success(`Synced metrics for ${synced} published ${synced === 1 ? "post" : "posts"}.`);
+      }
       router.refresh();
+    } catch {
+      toast.error("Network error while syncing metrics.");
     } finally {
       setSyncing(false);
     }
@@ -250,6 +307,45 @@ export function VideoAnalyticsDetailClient({
             <span className="tabular-num text-xs text-muted-foreground">
               Synced {formatJakartaDateTime(lastSyncedAt)}
             </span>
+          )}
+          <Button
+            variant="neutral"
+            size="sm"
+            nativeButton={false}
+            render={<Link href={`/analytics/compare?videos=${video.id}`} />}
+            className="font-bold"
+          >
+            <GitCompareArrows className="size-4" aria-hidden="true" />
+            <span>Compare</span>
+          </Button>
+          <Button
+            variant="neutral"
+            size="sm"
+            nativeButton={false}
+            render={<Link href={`/history?q=${encodeURIComponent(video.label)}`} />}
+            className="font-bold"
+          >
+            <History className="size-4" aria-hidden="true" />
+            <span>History</span>
+          </Button>
+          {platformJobs.some(
+            (j) =>
+              j.status === "SCHEDULED" ||
+              j.status === "READY" ||
+              j.status === "PROCESSING" ||
+              j.status === "RETRY_WAIT" ||
+              j.status === "FAILED"
+          ) && (
+            <Button
+              variant="neutral"
+              size="sm"
+              nativeButton={false}
+              render={<Link href="/queue" />}
+              className="font-bold"
+            >
+              <ListChecks className="size-4" aria-hidden="true" />
+              <span>Queue</span>
+            </Button>
           )}
           {missingPlatforms.length > 0 && (
             <Button
@@ -331,27 +427,31 @@ export function VideoAnalyticsDetailClient({
             </div>
 
             {/* Direct Published Links */}
-            <div className="flex flex-wrap items-center gap-2">
-              {ANALYTICS_PLATFORMS.map((platform) => {
-                const job = platformJobs.find(
-                  (j) => j.platform === platform && j.status === "PUBLISHED"
-                );
-                if (!job?.publishedUrl) return null;
-                return (
-                  <Button
-                    key={platform}
-                    size="xs"
-                    variant="neutral"
-                    nativeButton={false}
-                    render={<a href={job.publishedUrl} target="_blank" rel="noreferrer" />}
-                    className="font-bold"
-                  >
-                    <span>Open {PLATFORM_LABELS[platform]}</span>
-                    <ExternalLink className="size-3" aria-hidden="true" />
-                  </Button>
-                );
-              })}
-            </div>
+            {(() => {
+              const publishedLinks = ANALYTICS_PLATFORMS.flatMap((platform) =>
+                platformJobs
+                  .filter((j) => j.platform === platform && j.status === "PUBLISHED" && j.publishedUrl)
+                  .map((job) => ({ platform, job }))
+              );
+              if (publishedLinks.length === 0) return null;
+              return (
+                <div className="flex flex-wrap items-center gap-2">
+                  {publishedLinks.map(({ platform, job }) => (
+                    <Button
+                      key={job.jobId}
+                      size="xs"
+                      variant="neutral"
+                      nativeButton={false}
+                      render={<a href={job.publishedUrl!} target="_blank" rel="noreferrer" />}
+                      className="font-bold"
+                    >
+                      <span>Open {PLATFORM_LABELS[platform]}</span>
+                      <ExternalLink className="size-3" aria-hidden="true" />
+                    </Button>
+                  ))}
+                </div>
+              );
+            })()}
 
             {/* 4 Hero KPIs */}
             <div className="grid gap-3 grid-cols-2 xl:grid-cols-4 pt-1">
@@ -645,6 +745,22 @@ export function VideoAnalyticsDetailClient({
                     stackId="a"
                   />
                   <ChartLegend content={<ChartLegendContent />} />
+                  {experimentMarkers.map((marker) => (
+                    <ReferenceLine
+                      key={marker.shortDate}
+                      x={marker.shortDate}
+                      stroke="var(--foreground)"
+                      strokeWidth={2}
+                      strokeDasharray="4 3"
+                      label={{
+                        value: marker.label,
+                        position: "insideTopRight",
+                        fill: "var(--foreground)",
+                        fontSize: 10,
+                        fontWeight: 700,
+                      }}
+                    />
+                  ))}
                 </AreaChart>
               </ChartContainer>
 
@@ -656,7 +772,11 @@ export function VideoAnalyticsDetailClient({
                         ? `First period: ${formatCompactNumber(latestTrend.views)} views`
                         : `${deltaViews >= 0 ? "+" : ""}${formatCompactNumber(deltaViews)} views since ${prevTrend!.label}`}
                     </span>
-                    <TrendingUp className="size-3.5 shrink-0" aria-hidden="true" />
+                    {deltaViews < 0 ? (
+                      <TrendingDown className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
+                    ) : (
+                      <TrendingUp className="size-3.5 shrink-0" aria-hidden="true" />
+                    )}
                   </div>
                   <span className="tabular-num text-muted-foreground">
                     {groupedTrend.length === 1
@@ -670,21 +790,91 @@ export function VideoAnalyticsDetailClient({
         </section>
       </div>
 
+      {/* Title & Thumbnail Experiment Timeline */}
+      {experimentEvents.length > 0 && (
+        <section aria-label="Title and thumbnail experiments" className="neo-card p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FlaskConical className="size-4 text-foreground" aria-hidden="true" />
+              <h2 className="text-base font-bold tracking-tight text-foreground">
+                Title &amp; thumbnail experiments ({experimentEvents.length})
+              </h2>
+            </div>
+            <Link
+              href={`/history?q=${encodeURIComponent(video.label)}`}
+              className="text-xs font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
+            >
+              View full revision history
+            </Link>
+          </div>
+          <div className="divide-y-2 divide-border border-t-2 border-border">
+            {[...experimentEvents].reverse().map((ev) => (
+              <div
+                key={ev.id}
+                className="flex flex-wrap items-start justify-between gap-3 py-3 text-xs"
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <PlatformBadge platform={ev.platform} />
+                    <span className="tabular-num font-mono font-bold text-muted-foreground">
+                      {formatJakartaDateTime(ev.updatedAtIso)}
+                    </span>
+                    {ev.titleVariantLabel && (
+                      <span className="pill-info rounded-base px-1.5 py-0.5 text-[11px] font-bold">
+                        {ev.titleVariantLabel}
+                      </span>
+                    )}
+                    {ev.thumbnailVariantLabel && (
+                      <span className="pill-warning rounded-base px-1.5 py-0.5 text-[11px] font-bold">
+                        {ev.beforeThumbnailLabel &&
+                        ev.beforeThumbnailLabel !== ev.thumbnailVariantLabel
+                          ? `${ev.beforeThumbnailLabel} -> ${ev.thumbnailVariantLabel}`
+                          : ev.thumbnailVariantLabel}
+                      </span>
+                    )}
+                    <span className="pill-neutral rounded-base px-1.5 py-0.5 text-[11px] font-bold">
+                      {ev.fields.join(", ")}
+                    </span>
+                  </div>
+                  {ev.fields.includes("title") && ev.afterTitle && ev.afterTitle !== ev.beforeTitle && (
+                    <p className="text-muted-foreground">
+                      <span className="line-through opacity-75">{ev.beforeTitle || "(untitled)"}</span>{" "}
+                      <span className="font-bold text-foreground">to {ev.afterTitle}</span>
+                    </p>
+                  )}
+                </div>
+                {ev.viewsAfterDelta !== null && (
+                  <div className="shrink-0 text-right">
+                    <div
+                      className={
+                        ev.viewsAfterDelta >= 0
+                          ? "pill-success inline-block rounded-base px-2 py-0.5 font-mono text-[11px] font-bold tabular-num"
+                          : "pill-error inline-block rounded-base px-2 py-0.5 font-mono text-[11px] font-bold tabular-num"
+                      }
+                    >
+                      {ev.viewsAfterDelta >= 0 ? "+" : ""}
+                      {formatCompactNumber(ev.viewsAfterDelta)} views after
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Per-Platform Deep Breakdown Cards */}
       <section aria-label="Per-platform breakdown" className="space-y-3">
         <h2 className="text-xl font-bold tracking-tight text-foreground">
           Per-platform breakdown &amp; published metadata
         </h2>
 
-        <div className="grid gap-5 md:grid-cols-2 2xl:grid-cols-4">
-          {ANALYTICS_PLATFORMS.map((platform) => {
-            const job =
-              platformJobs.find((j) => j.platform === platform && j.status === "PUBLISHED") ??
-              platformJobs.find((j) => j.platform === platform) ??
-              null;
+        <div className="grid gap-5 lg:grid-cols-2">
+          {ANALYTICS_PLATFORMS.flatMap((platform) => {
+            const jobsForPlatform = platformJobs.filter((j) => j.platform === platform);
 
-            if (!job) {
-              return (
+            if (jobsForPlatform.length === 0) {
+              return [
                 <div
                   key={platform}
                   className="neo-card p-5 flex flex-col justify-between gap-4"
@@ -703,161 +893,162 @@ export function VideoAnalyticsDetailClient({
                       size="xs"
                       variant="default"
                       nativeButton={false}
-                      render={<Link href={`/compose?videos=${video.id}`} />}
+                      render={<Link href={`/compose?videos=${video.id}&platform=${platform}`} />}
                       className="font-bold"
                     >
                       <Send className="size-3.5" aria-hidden="true" />
                       <span>Schedule on {PLATFORM_LABELS[platform]}</span>
                     </Button>
                   </div>
-                </div>
-              );
+                </div>,
+              ];
             }
 
-            const latest = job.snapshots[job.snapshots.length - 1] ?? {
-              views: 0,
-              likes: 0,
-              comments: 0,
-              shares: 0,
-              saves: 0,
-              reach: 0,
-            };
-            const engRate = computeEngagementRate(latest);
-            const vpd = computeViewsPerDay(latest.views, job.scheduledAtIso);
+            return jobsForPlatform.map((job) => {
+              const latest = job.snapshots[job.snapshots.length - 1] ?? null;
+              const engRate = latest ? computeEngagementRate(latest) : 0;
+              const vpd = latest ? computeViewsPerDay(latest.views, job.scheduledAtIso) : 0;
 
-            return (
-              <article key={platform} className="neo-card overflow-hidden flex flex-col">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-border bg-background px-4 py-3">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <PlatformBadge platform={platform} />
-                    <PublishStatusBadge status={job.status} />
-                  </div>
-                  {job.publishedUrl && (
-                    <a
-                      href={job.publishedUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-xs font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
-                    >
-                      <span>Open</span>
-                      <ExternalLink className="size-3" aria-hidden="true" />
-                    </a>
-                  )}
-                </div>
-
-                <div className="flex flex-1 flex-col justify-between gap-4 p-4">
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-                      <span className="font-bold text-foreground truncate">
-                        {job.accountName ?? PLATFORM_LABELS[platform]}
-                      </span>
-                      <span className="tabular-num font-mono">
-                        {formatJakartaDateTime(job.scheduledAtIso)}
-                      </span>
+              return (
+                <article key={job.jobId} className="neo-card overflow-hidden flex flex-col">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-border bg-background px-4 py-3">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <PlatformBadge platform={platform} />
+                      <PublishStatusBadge status={job.status} />
                     </div>
+                    {job.publishedUrl && (
+                      <a
+                        href={job.publishedUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-bold text-foreground underline decoration-2 underline-offset-4 hover:opacity-75"
+                      >
+                        <span>Open</span>
+                        <ExternalLink className="size-3" aria-hidden="true" />
+                      </a>
+                    )}
+                  </div>
 
-                    <dl className="tabular-num grid grid-cols-3 gap-2 rounded-base border-2 border-border bg-background p-3 text-xs">
-                      <div>
-                        <dt className="text-muted-foreground">Views</dt>
-                        <dd className="font-mono text-sm font-bold text-foreground">
-                          {formatCompactNumber(latest.views)}
-                        </dd>
+                  <div className="flex flex-1 flex-col justify-between gap-4 p-4">
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                        <span className="font-bold text-foreground truncate">
+                          {job.accountName ?? PLATFORM_LABELS[platform]}
+                        </span>
+                        <span className="tabular-num font-mono">
+                          {formatJakartaDateTime(job.scheduledAtIso)}
+                        </span>
                       </div>
-                      <div>
-                        <dt className="text-muted-foreground">Likes</dt>
-                        <dd className="font-mono text-sm font-bold text-foreground">
-                          {formatCompactNumber(latest.likes)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-muted-foreground">Comments</dt>
-                        <dd className="font-mono text-sm font-bold text-foreground">
-                          {formatCompactNumber(latest.comments)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-muted-foreground">Views/day</dt>
-                        <dd className="font-mono font-bold text-foreground">
-                          {vpd.toFixed(1)}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-muted-foreground">Reach</dt>
-                        <dd className="font-mono font-bold text-foreground">
-                          {latest.reach > 0 ? formatCompactNumber(latest.reach) : "-"}
-                        </dd>
-                      </div>
-                      <div>
-                        <dt className="text-muted-foreground">Eng.</dt>
-                        <dd className="font-mono font-bold text-foreground">
-                          {engRate.toFixed(1)}%
-                        </dd>
-                      </div>
-                      {(latest.shares > 0 || latest.saves > 0) && (
-                        <>
+
+                      {job.status !== "PUBLISHED" && !latest ? (
+                        <div className="rounded-base border-2 border-border bg-background p-3 text-xs text-muted-foreground">
+                          Metrics will appear after this post is published and synced.
+                        </div>
+                      ) : (
+                        <dl className="tabular-num grid grid-cols-3 gap-2 rounded-base border-2 border-border bg-background p-3 text-xs">
                           <div>
-                            <dt className="text-muted-foreground">Shares</dt>
-                            <dd className="font-mono font-bold text-foreground">
-                              {formatCompactNumber(latest.shares)}
+                            <dt className="text-muted-foreground">Views</dt>
+                            <dd className="font-mono text-sm font-bold text-foreground">
+                              {formatCompactNumber(latest?.views ?? 0)}
                             </dd>
                           </div>
                           <div>
-                            <dt className="text-muted-foreground">Saves</dt>
-                            <dd className="font-mono font-bold text-foreground">
-                              {formatCompactNumber(latest.saves)}
+                            <dt className="text-muted-foreground">Likes</dt>
+                            <dd className="font-mono text-sm font-bold text-foreground">
+                              {formatCompactNumber(latest?.likes ?? 0)}
                             </dd>
                           </div>
-                        </>
+                          <div>
+                            <dt className="text-muted-foreground">Comments</dt>
+                            <dd className="font-mono text-sm font-bold text-foreground">
+                              {formatCompactNumber(latest?.comments ?? 0)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-muted-foreground">Views/day</dt>
+                            <dd className="font-mono font-bold text-foreground">
+                              {vpd.toFixed(1)}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-muted-foreground">Reach</dt>
+                            <dd className="font-mono font-bold text-foreground">
+                              {latest && latest.reach > 0 ? formatCompactNumber(latest.reach) : "-"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-muted-foreground">Eng.</dt>
+                            <dd className="font-mono font-bold text-foreground">
+                              {engRate.toFixed(1)}%
+                            </dd>
+                          </div>
+                          {latest && (latest.shares > 0 || latest.saves > 0) && (
+                            <>
+                              <div>
+                                <dt className="text-muted-foreground">Shares</dt>
+                                <dd className="font-mono font-bold text-foreground">
+                                  {formatCompactNumber(latest.shares)}
+                                </dd>
+                              </div>
+                              <div>
+                                <dt className="text-muted-foreground">Saves</dt>
+                                <dd className="font-mono font-bold text-foreground">
+                                  {formatCompactNumber(latest.saves)}
+                                </dd>
+                              </div>
+                            </>
+                          )}
+                        </dl>
                       )}
-                    </dl>
 
-                    <div className="space-y-1.5 text-xs">
-                      {job.title && (
+                      <div className="space-y-1.5 text-xs">
+                        {job.title && (
+                          <div>
+                            <span className="font-bold text-muted-foreground">Title: </span>
+                            <span className="font-bold text-foreground">{job.title}</span>
+                          </div>
+                        )}
                         <div>
-                          <span className="font-bold text-muted-foreground">Title: </span>
-                          <span className="font-bold text-foreground">{job.title}</span>
+                          <span className="font-bold text-muted-foreground">Caption: </span>
+                          <p className="mt-0.5 line-clamp-4 whitespace-pre-line text-foreground">
+                            {job.caption}
+                          </p>
                         </div>
-                      )}
-                      <div>
-                        <span className="font-bold text-muted-foreground">Caption: </span>
-                        <p className="mt-0.5 line-clamp-4 whitespace-pre-line text-foreground">
-                          {job.caption}
-                        </p>
-                      </div>
-                      {job.pinnedComment && (
-                        <div className="border-t-2 border-border pt-2 space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-bold text-muted-foreground">First comment</span>
-                            {job.commentStatus === "POSTED" && (
-                              <span className="pill-success rounded-base px-1.5 py-0.5 text-[11px] font-bold">
-                                Commented
-                              </span>
-                            )}
-                            {job.commentStatus === "SKIPPED" && (
-                              <span
-                                title={job.commentError ?? undefined}
-                                className="text-[11px] font-medium text-muted-foreground"
-                              >
-                                No auto-comment
-                              </span>
-                            )}
-                            {job.commentStatus === "FAILED" && (
-                              <span
-                                title={job.commentError ?? undefined}
-                                className="pill-error rounded-base px-1.5 py-0.5 text-[11px] font-bold"
-                              >
-                                Failed
-                              </span>
-                            )}
+                        {job.pinnedComment && (
+                          <div className="border-t-2 border-border pt-2 space-y-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-muted-foreground">First comment</span>
+                              {job.commentStatus === "POSTED" && (
+                                <span className="pill-success rounded-base px-1.5 py-0.5 text-[11px] font-bold">
+                                  Commented
+                                </span>
+                              )}
+                              {job.commentStatus === "SKIPPED" && (
+                                <span
+                                  title={job.commentError ?? undefined}
+                                  className="text-[11px] font-medium text-muted-foreground"
+                                >
+                                  No auto-comment
+                                </span>
+                              )}
+                              {job.commentStatus === "FAILED" && (
+                                <span
+                                  title={job.commentError ?? undefined}
+                                  className="pill-error rounded-base px-1.5 py-0.5 text-[11px] font-bold"
+                                >
+                                  Failed
+                                </span>
+                              )}
+                            </div>
+                            <p className="line-clamp-2 text-muted-foreground">{job.pinnedComment}</p>
                           </div>
-                          <p className="line-clamp-2 text-muted-foreground">{job.pinnedComment}</p>
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              </article>
-            );
+                </article>
+              );
+            });
           })}
         </div>
       </section>

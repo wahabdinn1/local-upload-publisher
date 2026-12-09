@@ -154,31 +154,31 @@ export function LibraryClient({
   const [reelPage, setReelPage] = useState<number>(1);
   const [reclaiming, setReclaiming] = useState(false);
 
-  async function refreshAll() {
-    const [vRes, sRes] = await Promise.all([
-      fetch("/api/videos"),
-      fetch("/api/hubz-import"),
-    ]);
-    if (vRes.ok) {
-      const vData = await vRes.json();
-      setVideos(vData.videos);
-    }
-    if (sRes.ok) {
-      const sData = await sRes.json();
-      setScan(sData);
-      setSelectedSlugs(
-        (sData.projects as ScannedHubzProject[])
-          .filter((p) => !p.alreadyImported)
-          .map((p) => p.slug)
-      );
-    }
+  function refreshAll() {
+    window.dispatchEvent(new Event("hubz:notifications-refresh"));
     router.refresh();
   }
 
   async function handleRescan() {
     setScanning(true);
     try {
-      await refreshAll();
+      const res = await fetch("/api/hubz-import");
+      const sData = (await res.json().catch(() => null)) as ScanResult | null;
+      if (!res.ok || !sData) {
+        toast.error("Failed to rescan project folders.");
+        return;
+      }
+      setScan(sData);
+      const pending = sData.projects.filter((p) => !p.alreadyImported);
+      setSelectedSlugs(pending.map((p) => p.slug));
+      toast.info(
+        pending.length > 0
+          ? `Found ${pending.length} unimported ${pending.length === 1 ? "project" : "projects"}.`
+          : `All ${sData.projects.length} projects are already imported.`
+      );
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
+    } catch {
+      toast.error("Network error while rescanning folders.");
     } finally {
       setScanning(false);
     }
@@ -214,7 +214,9 @@ export function LibraryClient({
             : "All imported project videos & metadata are already up to date."
         );
       }
-      await refreshAll();
+      refreshAll();
+    } catch {
+      toast.error("Network error while syncing project kits.");
     } finally {
       setRefreshingSlug(null);
     }
@@ -245,7 +247,9 @@ export function LibraryClient({
       } else {
         toast.info("No duplicate MP4 copies found to reclaim.");
       }
-      await refreshAll();
+      refreshAll();
+    } catch {
+      toast.error("Network error while reclaiming duplicate MP4 files.");
     } finally {
       setReclaiming(false);
     }
@@ -260,18 +264,21 @@ export function LibraryClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ slugs: selectedSlugs }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as {
+        results?: Array<{ status: string }>;
+        error?: string;
+      };
       if (!res.ok) {
         toast.error(data.error ?? "Failed to import selected projects.");
         return;
       }
-      const importedCount = (data.results as Array<{ status: string }>).filter(
-        (r) => r.status === "imported"
-      ).length;
+      const importedCount = (data.results ?? []).filter((r) => r.status === "imported").length;
       toast.success(
         `Imported ${importedCount} project${importedCount === 1 ? "" : "s"} with full metadata.`
       );
-      await refreshAll();
+      refreshAll();
+    } catch {
+      toast.error("Network error while importing projects.");
     } finally {
       setImporting(false);
     }
@@ -285,13 +292,15 @@ export function LibraryClient({
       const fd = new FormData();
       fd.append("file", file);
       const res = await fetch("/api/videos", { method: "POST", body: fd });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
         toast.error(data.error ?? "Upload failed.");
         return;
       }
       toast.success(`Uploaded ${file.name} to library.`);
-      await refreshAll();
+      refreshAll();
+    } catch {
+      toast.error("Network error while uploading file.");
     } finally {
       setUploading(false);
       e.target.value = "";
@@ -303,8 +312,9 @@ export function LibraryClient({
     setDeleting(true);
     try {
       const res = await fetch(`/api/videos/${deleteTarget.id}`, { method: "DELETE" });
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
       if (!res.ok) {
-        toast.error("Failed to delete video.");
+        toast.error(data.error ?? "Failed to delete video.");
         return;
       }
       setSelectedVideoIds((prev) => prev.filter((id) => id !== deleteTarget.id));
@@ -312,7 +322,9 @@ export function LibraryClient({
         `Removed ${deleteTarget.sourceProjectSlug ?? deleteTarget.originalName} from library.`
       );
       setDeleteTarget(null);
-      await refreshAll();
+      refreshAll();
+    } catch {
+      toast.error("Network error while deleting video.");
     } finally {
       setDeleting(false);
     }
@@ -891,15 +903,19 @@ export function LibraryClient({
                       : "neo-card overflow-hidden flex flex-col"
                   }
                 >
-                  {/* Portrait Poster Frame */}
-                  <div className="media-frame aspect-[4/5] w-full border-b-2 border-border">
+                  {/* Poster Frame: keep 16:9 text readable via contain, crop portrait via cover */}
+                  <div className="media-frame aspect-[4/5] w-full border-b-2 border-border bg-background">
                     {thumb ? (
                       // eslint-disable-next-line @next/next/no-img-element
                       <img
                         src={`/api/media/stream/${thumb}`}
                         alt=""
                         loading="lazy"
-                        className="h-full w-full object-cover"
+                        className={
+                          isLandscape
+                            ? "h-full w-full object-contain"
+                            : "h-full w-full object-cover"
+                        }
                       />
                     ) : (
                       <div className="flex h-full items-center justify-center">
@@ -993,7 +1009,20 @@ export function LibraryClient({
                         <div className="min-w-0">
                           <dt className="text-muted-foreground">Jobs</dt>
                           <dd className="tabular-num truncate font-bold text-foreground">
-                            {video.jobCount}
+                            {video.jobCount > 0 ? (
+                              <Link
+                                href={
+                                  (video.publishedPlatforms?.length ?? 0) > 0
+                                    ? `/analytics/${video.id}`
+                                    : "/queue"
+                                }
+                                className="underline decoration-2 underline-offset-4 hover:opacity-75"
+                              >
+                                {video.jobCount}
+                              </Link>
+                            ) : (
+                              0
+                            )}
                           </dd>
                         </div>
                       </dl>
@@ -1025,9 +1054,10 @@ export function LibraryClient({
                             </div>
                           )}
 
-                          {(over90s || (video.publishedPlatforms?.length ?? 0) > 0) && (
+                          {((over90s && !isLongForm) ||
+                            (video.publishedPlatforms?.length ?? 0) > 0) && (
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {over90s && (
+                              {over90s && !isLongForm && (
                                 <span className="pill-warning inline-flex items-center gap-1 rounded-base px-2 py-0.5 text-[11px] font-bold">
                                   <AlertTriangle className="size-3" aria-hidden="true" />
                                   Over 90s (Page Video)
@@ -1037,13 +1067,14 @@ export function LibraryClient({
                                 const chip = PLATFORM_CHIP_META[p];
                                 if (!chip) return null;
                                 return (
-                                  <span
+                                  <Link
                                     key={p}
-                                    title={`Published or scheduled on ${p}`}
-                                    className={`${chip.cls} rounded-base px-1.5 py-0.5 text-[11px] font-bold`}
+                                    href={`/analytics/${video.id}`}
+                                    title={`View ${p} analytics & details`}
+                                    className={`${chip.cls} rounded-base px-1.5 py-0.5 text-[11px] font-bold hover:opacity-85`}
                                   >
                                     {chip.short}
-                                  </span>
+                                  </Link>
                                 );
                               })}
                             </div>
@@ -1052,15 +1083,53 @@ export function LibraryClient({
                       )}
                     </div>
 
-                    <div className="flex items-center justify-between gap-2 border-t-2 border-border pt-3">
-                      <Button
-                        variant="default"
-                        size="xs"
-                        nativeButton={false}
-                        render={<Link href={`/compose?videos=${video.id}`} />}
-                      >
-                        Schedule
-                      </Button>
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t-2 border-border pt-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          variant="default"
+                          size="xs"
+                          nativeButton={false}
+                          render={<Link href={`/compose?videos=${video.id}`} />}
+                        >
+                          Schedule
+                        </Button>
+                        {video.jobCount > 0 && (
+                          <Button
+                            variant="neutral"
+                            size="xs"
+                            nativeButton={false}
+                            render={
+                              <Link
+                                href={
+                                  (video.publishedPlatforms?.length ?? 0) > 0
+                                    ? `/analytics/${video.id}`
+                                    : "/queue"
+                                }
+                              />
+                            }
+                            className="font-bold"
+                          >
+                            {(video.publishedPlatforms?.length ?? 0) > 0 ? "Analytics" : "Queue"}
+                          </Button>
+                        )}
+                        {(video.publishedPlatforms?.length ?? 0) > 0 && (
+                          <Button
+                            variant="neutral"
+                            size="xs"
+                            nativeButton={false}
+                            render={
+                              <Link
+                                href={`/history?q=${encodeURIComponent(
+                                  video.sourceProjectSlug || video.originalName
+                                )}`}
+                              />
+                            }
+                            className="font-bold"
+                          >
+                            History
+                          </Button>
+                        )}
+                      </div>
                       <div className="flex items-center gap-1.5">
                         {video.sourceProjectSlug && (
                           <Button
@@ -1106,7 +1175,7 @@ export function LibraryClient({
                 {reelPageStart + 1}-{Math.min(reelPageStart + reelPageSize, filteredVideos.length)}
               </strong>{" "}
               of{" "}
-              <strong className="font-mono text-foreground">{filteredVideos.length}</strong> reels
+              <strong className="font-mono text-foreground">{filteredVideos.length}</strong> videos
             </span>
 
             <nav aria-label="Saved reels pagination" className="flex flex-wrap items-center gap-1.5">
@@ -1164,22 +1233,33 @@ export function LibraryClient({
 
       {/* Sticky Bottom Batch Bar */}
       {selectedVideoIds.length > 0 && (
-        <div className="fixed right-6 bottom-6 z-40 neo-card bg-main text-main-foreground px-4 py-3 flex items-center gap-4">
+        <div className="fixed right-4 bottom-4 sm:right-6 sm:bottom-6 z-40 max-w-[calc(100vw-2rem)] neo-card bg-main text-main-foreground px-3.5 py-2.5 flex flex-wrap items-center gap-3">
           <div className="text-xs font-bold">
             <span className="tabular-num">
               {selectedVideoIds.length} video{selectedVideoIds.length === 1 ? "" : "s"}
             </span>
-            <span className="ml-1.5">selected for batch</span>
+            <span className="ml-1.5">selected</span>
           </div>
-          <Button
-            variant="neutral"
-            size="sm"
-            nativeButton={false}
-            render={<Link href={`/compose?videos=${selectedVideoIds.join(",")}`} />}
-          >
-            <Send className="size-3.5" aria-hidden="true" />
-            <span>Batch compose</span>
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              type="button"
+              variant="neutral"
+              size="sm"
+              onClick={() => setSelectedVideoIds([])}
+              className="cursor-pointer font-bold"
+            >
+              Clear
+            </Button>
+            <Button
+              variant="neutral"
+              size="sm"
+              nativeButton={false}
+              render={<Link href={`/compose?videos=${selectedVideoIds.join(",")}`} />}
+            >
+              <Send className="size-3.5" aria-hidden="true" />
+              <span>Batch compose</span>
+            </Button>
+          </div>
         </div>
       )}
 
@@ -1220,7 +1300,10 @@ export function LibraryClient({
                 <div>
                   <dt className="text-muted-foreground">Resolution</dt>
                   <dd className="tabular-num font-bold text-foreground">
-                    {previewVideo.width}×{previewVideo.height} ({previewVideo.fps ?? "-"} fps)
+                    {previewVideo.width && previewVideo.height
+                      ? `${previewVideo.width}×${previewVideo.height}`
+                      : "-"}{" "}
+                    ({previewVideo.fps ?? "-"} fps)
                   </dd>
                 </div>
                 <div>

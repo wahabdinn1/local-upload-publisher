@@ -51,6 +51,16 @@ import {
 } from "@/lib/time";
 import type { Platform } from "@/server/platforms/types";
 import { isLongFormDuration, validateForPlatform } from "@/server/publishing/validation";
+import {
+  computeBatchSlotDates,
+  detectSlotCollisions,
+  findNextOpenStartWib,
+  type OccupiedScheduleSlot,
+  resolvePresetStartWib,
+  SCHEDULE_PRESETS,
+  type SchedulePreset,
+  type SlotCollision,
+} from "./schedule-slots";
 
 type ComposerVideo = {
   id: string;
@@ -93,7 +103,8 @@ type VideoDraft = {
   instagramShareToFeed: boolean;
   youtubeUploadCaptions: boolean;
   youtubeUploadThumbnail: boolean;
-  selectedThumbnailPath: string;
+  youtubeThumbnailPath: string;
+  facebookThumbnailPath: string;
 };
 
 function defaultStartWib(): string {
@@ -160,7 +171,8 @@ function buildInitialDraft(
     youtubeUploadThumbnail: Boolean(
       defaultThumbPath || video.thumbnail16x9Path || video.thumbnail9x16Path
     ),
-    selectedThumbnailPath: defaultThumbPath,
+    youtubeThumbnailPath: defaultThumbPath,
+    facebookThumbnailPath: defaultThumbPath,
   };
 }
 
@@ -184,6 +196,8 @@ function Section({
 }) {
   return (
     <div
+      inert={!open || undefined}
+      aria-hidden={!open}
       className={`grid transition-[grid-template-rows] duration-200 ease-out ${
         open ? "grid-rows-[1fr]" : "grid-rows-[0fr]"
       }`}
@@ -204,6 +218,7 @@ const INTERVAL_LABELS: Record<string, string> = {
   "720": "Every 12 hours",
   "1440": "Every 1 day (24h)",
   "2880": "Every 2 days (48h)",
+  "10080": "Every 7 days (Weekly)",
 };
 
 const FB_MODE_LABELS: Record<"REELS" | "VIDEO", string> = {
@@ -219,12 +234,18 @@ const TT_MODE_LABELS: Record<"DIRECT_POST" | "INBOX_DRAFT", string> = {
 export function BatchComposerClient({
   videos,
   accounts,
+  occupiedSlots = [],
   initialSelectedIds,
+  initialPlatform = null,
+  initialDate = null,
   defaultYoutubeCategoryId = "27",
 }: {
   videos: ComposerVideo[];
   accounts: AccountOption[];
+  occupiedSlots?: OccupiedScheduleSlot[];
   initialSelectedIds: string[];
+  initialPlatform?: Platform | null;
+  initialDate?: string | null;
   defaultYoutubeCategoryId?: string;
 }) {
   const router = useRouter();
@@ -253,16 +274,19 @@ export function BatchComposerClient({
     if (initialSelectedIds.length > 0) {
       return initialSelectedIds.filter((id) => videos.some((v) => v.id === id));
     }
-    return videos.map((v) => v.id);
+    return videos.slice(0, 20).map((v) => v.id);
   });
   const [selectedPlatforms, setSelectedPlatforms] = useState<Platform[]>(() => {
+    if (initialPlatform) {
+      return [initialPlatform];
+    }
     const connected = ALL_PLATFORMS.filter((p) => accounts.some((a) => a.platform === p));
     const base: Platform[] =
       connected.length > 0 ? connected : ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"];
     const initialVideos =
       initialSelectedIds.length > 0
         ? videos.filter((v) => initialSelectedIds.includes(v.id))
-        : videos;
+        : videos.slice(0, 20);
     const pruned = prunePlatformsForSelection(base, initialVideos);
     return pruned.length > 0 ? pruned : ["YOUTUBE", "FACEBOOK"];
   });
@@ -278,9 +302,13 @@ export function BatchComposerClient({
   });
   const [scheduleMode, setScheduleMode] = useState<"now" | "scheduled">("scheduled");
   const [nowAnchorUtc, setNowAnchorUtc] = useState<Date>(() => new Date());
-  const [startWib, setStartWib] = useState<string>(defaultStartWib);
+  const [startWib, setStartWib] = useState<string>(() =>
+    initialDate ? `${initialDate}T18:30` : defaultStartWib()
+  );
   const [fallbackUtc] = useState<Date>(() => new Date(Date.now() + 24 * 60 * 60 * 1000));
   const [intervalMinutes, setIntervalMinutes] = useState<number>(1440);
+  const [cadenceDays, setCadenceDays] = useState<number[] | null>(null);
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const defaultTikTokMode: "DIRECT_POST" | "INBOX_DRAFT" = accounts.some(
@@ -385,13 +413,13 @@ export function BatchComposerClient({
 
   function moveVideo(id: string, direction: -1 | 1) {
     setVideoOrder((prev) => {
-      const readyIds = readyEntries.map((r) => r.video.id);
-      const visIdx = readyIds.indexOf(id);
+      const visibleIds = filteredReadyEntries.map((r) => r.video.id);
+      const visIdx = visibleIds.indexOf(id);
       const targetVisIdx = visIdx + direction;
-      if (visIdx === -1 || targetVisIdx < 0 || targetVisIdx >= readyIds.length) {
+      if (visIdx === -1 || targetVisIdx < 0 || targetVisIdx >= visibleIds.length) {
         return prev;
       }
-      const targetId = readyIds[targetVisIdx];
+      const targetId = visibleIds[targetVisIdx];
       const next = [...prev];
       const fromIdx = next.indexOf(id);
       const toIdx = next.indexOf(targetId);
@@ -442,23 +470,120 @@ export function BatchComposerClient({
         baseUtc = fallbackUtc;
       }
     }
-    return activeEntries.map((entry, idx) => {
-      const slotUtc = new Date(baseUtc.getTime() + idx * intervalMinutes * 60 * 1000);
-      return {
-        video: entry.video,
-        pendingPlatforms: entry.pendingPlatforms,
-        skippedPlatforms: entry.skippedPlatforms,
-        deniedPlatforms: entry.deniedPlatforms,
-        scheduledAtUtc: slotUtc,
-      };
+    const slotDates = computeBatchSlotDates({
+      baseUtc,
+      count: activeEntries.length,
+      intervalMinutes,
+      cadenceDays: scheduleMode === "scheduled" ? cadenceDays : null,
     });
-  }, [activeEntries, scheduleMode, nowAnchorUtc, startWib, intervalMinutes, fallbackUtc]);
+    return activeEntries.map((entry, idx) => ({
+      video: entry.video,
+      pendingPlatforms: entry.pendingPlatforms,
+      skippedPlatforms: entry.skippedPlatforms,
+      deniedPlatforms: entry.deniedPlatforms,
+      scheduledAtUtc: slotDates[idx] ?? baseUtc,
+    }));
+  }, [activeEntries, scheduleMode, nowAnchorUtc, startWib, intervalMinutes, cadenceDays, fallbackUtc]);
+
+  const slotCollisions = useMemo<SlotCollision[]>(() => {
+    if (scheduleMode !== "scheduled") return [];
+    return detectSlotCollisions(
+      computedSchedule.map((item) => ({
+        videoId: item.video.id,
+        platforms: item.pendingPlatforms,
+        scheduledAtUtc: item.scheduledAtUtc,
+      })),
+      occupiedSlots
+    );
+  }, [scheduleMode, computedSchedule, occupiedSlots]);
+
+  const collisionsByVideoId = useMemo(() => {
+    const map = new Map<string, SlotCollision[]>();
+    for (const c of slotCollisions) {
+      const list = map.get(c.videoId) ?? [];
+      list.push(c);
+      map.set(c.videoId, list);
+    }
+    return map;
+  }, [slotCollisions]);
+
+  function applySchedulePreset(preset: SchedulePreset) {
+    setScheduleMode("scheduled");
+    setStartWib(resolvePresetStartWib(preset));
+    setIntervalMinutes(preset.intervalMinutes);
+    setCadenceDays(preset.cadenceDays);
+    setActivePresetId(preset.id);
+    toast.success(`Applied preset: ${preset.label}.`);
+  }
+
+  function shiftToOpenSlot() {
+    const nextStart = findNextOpenStartWib({
+      startWib,
+      plannedEntries: computedSchedule.map((item) => ({
+        videoId: item.video.id,
+        platforms: item.pendingPlatforms,
+      })),
+      intervalMinutes,
+      cadenceDays,
+      occupiedSlots,
+    });
+    if (!nextStart) {
+      toast.warning("No collision-free slot found within the next 30 days.");
+      return;
+    }
+    setStartWib(nextStart);
+    toast.success(`Shifted schedule to ${nextStart.replace("T", " ")} WIB.`);
+  }
 
   const totalJobCount = useMemo(() => countEligibleJobs(activeEntries), [activeEntries]);
+
+  const hasConnectedTikTokAccount = useMemo(
+    () => accounts.some((a) => a.platform === "TIKTOK"),
+    [accounts]
+  );
+
+  const totalBlockingErrorCount = useMemo(() => {
+    let count = 0;
+    for (const { video, pendingPlatforms, scheduledAtUtc } of computedSchedule) {
+      const d = drafts[video.id];
+      if (!d) continue;
+      for (const platform of pendingPlatforms) {
+        const { title, caption } = resolvePlatformDraftCopy(d, video.kit, platform);
+        const issues = validateForPlatform({
+          platform,
+          durationMs: video.durationMs,
+          width: video.width,
+          height: video.height,
+          title,
+          caption,
+          attributionText: d.attributionText,
+          scheduledAt: scheduledAtUtc,
+          platformOptions:
+            platform === "FACEBOOK"
+              ? { postMode: d.facebookPostMode }
+              : platform === "TIKTOK"
+                ? { mode: hasConnectedTikTokAccount ? d.tiktokPublishMode : "ASSISTED" }
+                : {},
+        });
+        count += issues.filter((i) => i.level === "error").length;
+      }
+    }
+    return count;
+  }, [computedSchedule, drafts, hasConnectedTikTokAccount]);
+
+  const exceedsBatchLimit = totalJobCount > 100;
 
   async function handleSubmit() {
     if (totalJobCount === 0) {
       toast.error("Select at least one eligible video and target channel.");
+      return;
+    }
+    if (exceedsBatchLimit) {
+      toast.error("Maximum 100 jobs per batch. Uncheck some videos or target channels.");
+      return;
+    }
+    if (totalBlockingErrorCount > 0) {
+      toast.error("Fix blocking validation errors on the selected cards before queuing.");
       return;
     }
 
@@ -494,8 +619,8 @@ export function BatchComposerClient({
                 selfDeclaredMadeForKids: false,
                 uploadCaptions: d.youtubeUploadCaptions,
                 uploadThumbnail: d.youtubeUploadThumbnail,
-                ...(d.youtubeUploadThumbnail && d.selectedThumbnailPath
-                  ? { thumbnailPath: d.selectedThumbnailPath }
+                ...(d.youtubeUploadThumbnail && d.youtubeThumbnailPath
+                  ? { thumbnailPath: d.youtubeThumbnailPath }
                   : {}),
                 autoPostComment: shouldAutoComment,
               }
@@ -503,11 +628,11 @@ export function BatchComposerClient({
               ? {
                   postMode: d.facebookPostMode,
                   ...(d.facebookPostMode === "VIDEO" &&
-                  d.selectedThumbnailPath &&
+                  d.facebookThumbnailPath &&
                   ((video.width != null && video.height != null && video.width > video.height) ||
                     (video.kit?.thumbnailVariants?.filter((t) => Boolean(t.path?.trim())).length ??
                       0) > 1)
-                    ? { thumbnailPath: d.selectedThumbnailPath }
+                    ? { thumbnailPath: d.facebookThumbnailPath }
                     : {}),
                   autoPostComment: shouldAutoComment,
                   autoPostFbStory: d.autoPostFbStory,
@@ -551,7 +676,11 @@ export function BatchComposerClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ jobs: jobsPayload }),
       });
-      const data = await res.json();
+      const data = (await res.json().catch(() => ({}))) as {
+        count?: number;
+        error?: string;
+        validationErrors?: Array<{ message: string }>;
+      };
       if (!res.ok) {
         if (data.validationErrors?.length) {
           toast.error(data.validationErrors[0].message);
@@ -561,8 +690,11 @@ export function BatchComposerClient({
         return;
       }
       toast.success(`Scheduled ${data.count} jobs into the queue.`);
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.push("/queue");
       router.refresh();
+    } catch {
+      toast.error("Network error while scheduling batch.");
     } finally {
       setSubmitting(false);
     }
@@ -593,12 +725,17 @@ export function BatchComposerClient({
             Batch compose
           </h1>
           <p className="text-sm text-muted-foreground">
-            Pick multiple reels, set a staggered WIB cadence, verify per-platform metadata, and queue everything at once.
+            Pick videos, set a staggered WIB cadence, verify per-platform metadata, and queue everything at once.
           </p>
         </div>
         <Button
           onClick={handleSubmit}
-          disabled={submitting || totalJobCount === 0}
+          disabled={
+            submitting ||
+            totalJobCount === 0 ||
+            totalBlockingErrorCount > 0 ||
+            exceedsBatchLimit
+          }
           className="cursor-pointer font-bold"
         >
           <Send className="size-4" aria-hidden="true" />
@@ -607,9 +744,13 @@ export function BatchComposerClient({
               ? scheduleMode === "now"
                 ? "Queuing…"
                 : "Scheduling…"
-              : scheduleMode === "now"
-                ? `Publish now (${intervalMinutes === 0 ? "same time" : `+${intervalMinutes >= 60 ? `${intervalMinutes / 60}h` : `${intervalMinutes}m`}`}, ${totalJobCount} jobs)`
-                : `Schedule all (${intervalMinutes === 0 ? "same time" : `+${intervalMinutes >= 60 ? `${intervalMinutes / 60}h` : `${intervalMinutes}m`}`}, ${totalJobCount} jobs)`}
+              : exceedsBatchLimit
+                ? `Too many jobs (${totalJobCount} / 100 max)`
+                : totalBlockingErrorCount > 0
+                  ? `Fix ${totalBlockingErrorCount} blocking ${totalBlockingErrorCount === 1 ? "issue" : "issues"}`
+                  : scheduleMode === "now"
+                    ? `Publish now (${intervalMinutes === 0 ? "same time" : `+${intervalMinutes >= 60 ? `${intervalMinutes / 60}h` : `${intervalMinutes}m`}`}, ${totalJobCount} jobs)`
+                    : `Schedule all (${intervalMinutes === 0 ? "same time" : `+${intervalMinutes >= 60 ? `${intervalMinutes / 60}h` : `${intervalMinutes}m`}`}, ${totalJobCount} jobs)`}
           </span>
         </Button>
       </div>
@@ -749,13 +890,14 @@ export function BatchComposerClient({
               </p>
             ) : filteredReadyEntries.length === 0 ? (
               <p className="rounded-base border-2 border-border bg-background px-3 py-2.5 text-xs text-muted-foreground">
-                No videos match &ldquo;{videoSearch.trim()}&rdquo;.
+                {videoSearch.trim()
+                  ? `No videos match "${videoSearch.trim()}".`
+                  : "No videos match the active format or season filter."}
               </p>
             ) : (
               <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
-                {filteredReadyEntries.map((entry) => {
+                {filteredReadyEntries.map((entry, filteredIdx) => {
                   const v = entry.video;
-                  const readyIdx = readyEntries.findIndex((r) => r.video.id === v.id);
                   const checked = selectedVideoIds.includes(v.id);
                   const isDragging = draggedVideoId === v.id;
                   return (
@@ -819,7 +961,7 @@ export function BatchComposerClient({
                         <button
                           type="button"
                           onClick={() => moveVideo(v.id, -1)}
-                          disabled={readyIdx <= 0}
+                          disabled={filteredIdx <= 0}
                           aria-label={`Move ${v.sourceProjectSlug ?? v.originalName} up`}
                           className="flex size-7 items-center justify-center rounded-base border border-border bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-35 cursor-pointer max-sm:size-9"
                         >
@@ -828,7 +970,7 @@ export function BatchComposerClient({
                         <button
                           type="button"
                           onClick={() => moveVideo(v.id, 1)}
-                          disabled={readyIdx === -1 || readyIdx === readyEntries.length - 1}
+                          disabled={filteredIdx === filteredReadyEntries.length - 1}
                           aria-label={`Move ${v.sourceProjectSlug ?? v.originalName} down`}
                           className="flex size-7 items-center justify-center rounded-base border border-border bg-secondary-background text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-35 cursor-pointer max-sm:size-9"
                         >
@@ -1087,15 +1229,43 @@ export function BatchComposerClient({
                 )}
                 <h2 className="text-sm font-bold text-foreground">Schedule cadence (WIB)</h2>
               </span>
-              <span className="truncate text-xs text-muted-foreground">
-                {scheduleMode === "now"
-                  ? "Publish now"
-                  : `${INTERVAL_LABELS[String(intervalMinutes)] ?? ""} · ${totalJobCount} jobs`}
+              <span className="inline-flex items-center gap-1.5 truncate text-xs text-muted-foreground">
+                {slotCollisions.length > 0 && (
+                  <span className="pill-warning rounded-base px-1.5 py-0.5 text-[10px] font-bold">
+                    {slotCollisions.length} conflict{slotCollisions.length === 1 ? "" : "s"}
+                  </span>
+                )}
+                <span>
+                  {scheduleMode === "now"
+                    ? "Publish now"
+                    : `${cadenceDays ? "Wed/Sat" : (INTERVAL_LABELS[String(intervalMinutes)] ?? "")} · ${totalJobCount} jobs`}
+                </span>
               </span>
             </button>
 
             <Section open={openSections.cadence}>
             <div className="space-y-2.5">
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-bold text-muted-foreground">Quick presets</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {SCHEDULE_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      title={preset.hint}
+                      onClick={() => applySchedulePreset(preset)}
+                      className={
+                        activePresetId === preset.id && scheduleMode === "scheduled"
+                          ? "h-7 cursor-pointer rounded-base border-2 border-border bg-main px-2 text-[11px] font-bold text-main-foreground"
+                          : "h-7 cursor-pointer rounded-base border border-border bg-background px-2 text-[11px] font-bold text-foreground hover:bg-accent"
+                      }
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div
                 role="radiogroup"
                 aria-label="Publish timing"
@@ -1141,7 +1311,10 @@ export function BatchComposerClient({
                     id="start-wib"
                     type="datetime-local"
                     value={startWib}
-                    onChange={(e) => setStartWib(e.target.value)}
+                    onChange={(e) => {
+                      setStartWib(e.target.value);
+                      setActivePresetId(null);
+                    }}
                     className="text-xs"
                   />
                 </div>
@@ -1159,7 +1332,11 @@ export function BatchComposerClient({
                   items={INTERVAL_LABELS}
                   value={String(intervalMinutes)}
                   onValueChange={(val) => {
-                    if (val !== null) setIntervalMinutes(Number(val));
+                    if (val !== null) {
+                      setIntervalMinutes(Number(val));
+                      setCadenceDays(null);
+                      setActivePresetId(null);
+                    }
                   }}
                 >
                   <SelectTrigger
@@ -1179,9 +1356,40 @@ export function BatchComposerClient({
                     <SelectItem value="720">Every 12 hours</SelectItem>
                     <SelectItem value="1440">Every 1 day (24h)</SelectItem>
                     <SelectItem value="2880">Every 2 days (48h)</SelectItem>
+                    <SelectItem value="10080">Every 7 days (Weekly)</SelectItem>
                   </SelectContent>
                 </Select>
+                {cadenceDays && scheduleMode === "scheduled" && (
+                  <p className="text-[11px] font-medium text-muted-foreground">
+                    Cadence active: Wednesdays &amp; Saturdays (pick an interval above to switch back).
+                  </p>
+                )}
               </div>
+
+              {slotCollisions.length > 0 && (
+                <div
+                  role="status"
+                  className="pill-warning space-y-2 rounded-base p-2.5 text-xs font-bold"
+                >
+                  <div className="flex items-start gap-1.5">
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      {slotCollisions.length} slot{" "}
+                      {slotCollisions.length === 1 ? "conflict" : "conflicts"} within 60m of
+                      existing scheduled posts.
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="neutral"
+                    onClick={shiftToOpenSlot}
+                    className="w-full cursor-pointer font-bold"
+                  >
+                    Shift to next open slot
+                  </Button>
+                </div>
+              )}
 
               {computedSchedule.length > 0 && (
               <ol className="space-y-2 border-t-2 border-border pt-3">
@@ -1244,8 +1452,8 @@ export function BatchComposerClient({
                       thumbVariants[titleIdx])?.path
                   : undefined;
               const thumbPath = isLandscape
-                ? d.selectedThumbnailPath || video.thumbnail16x9Path || video.thumbnail9x16Path
-                : video.thumbnail9x16Path || d.selectedThumbnailPath || video.thumbnail16x9Path;
+                ? d.youtubeThumbnailPath || video.thumbnail16x9Path || video.thumbnail9x16Path
+                : video.thumbnail9x16Path || d.youtubeThumbnailPath || video.thumbnail16x9Path;
               const isLandscapeThumb =
                 isLandscape || (!video.thumbnail9x16Path && Boolean(thumbPath));
               const hasConnectedTikTok = accounts.some((a) => a.platform === "TIKTOK");
@@ -1329,6 +1537,28 @@ export function BatchComposerClient({
                                 .join(", ")}
                             </span>
                           )}
+                          {(collisionsByVideoId.get(video.id)?.length ?? 0) > 0 && (
+                            <span
+                              title={collisionsByVideoId
+                                .get(video.id)!
+                                .map(
+                                  (c) =>
+                                    `${c.platform}: overlaps "${c.existingTitle}" (${utcToJakartaLocalInput(new Date(c.existingUtcIso)).replace("T", " ")} WIB)`
+                                )
+                                .join(" | ")}
+                              className="pill-warning rounded-base px-2 py-0.5 text-[11px] font-bold"
+                            >
+                              Slot conflict (
+                              {Array.from(
+                                new Set(
+                                  collisionsByVideoId
+                                    .get(video.id)!
+                                    .map((c) => PLATFORM_SHORT_LABEL[c.platform] ?? c.platform)
+                                )
+                              ).join(", ")}
+                              )
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -1369,10 +1599,24 @@ export function BatchComposerClient({
                     className="w-full"
                   >
                     <TabsList className="flex flex-wrap h-auto">
-                      <TabsTrigger value="youtube" className="text-xs cursor-pointer max-sm:min-h-9">
+                      <TabsTrigger
+                        value="youtube"
+                        className={
+                          pendingPlatforms.includes("YOUTUBE")
+                            ? "text-xs cursor-pointer max-sm:min-h-9"
+                            : "text-xs opacity-55 cursor-pointer max-sm:min-h-9"
+                        }
+                      >
                         {isLongForm ? "YouTube Video" : "YouTube Shorts"}
                       </TabsTrigger>
-                      <TabsTrigger value="facebook" className="text-xs cursor-pointer max-sm:min-h-9">
+                      <TabsTrigger
+                        value="facebook"
+                        className={
+                          pendingPlatforms.includes("FACEBOOK")
+                            ? "text-xs cursor-pointer max-sm:min-h-9"
+                            : "text-xs opacity-55 cursor-pointer max-sm:min-h-9"
+                        }
+                      >
                         Facebook
                       </TabsTrigger>
                       <TabsTrigger
@@ -1386,7 +1630,9 @@ export function BatchComposerClient({
                         className={
                           isLongForm
                             ? "text-xs opacity-45 cursor-not-allowed max-sm:min-h-9"
-                            : "text-xs cursor-pointer max-sm:min-h-9"
+                            : pendingPlatforms.includes("INSTAGRAM")
+                              ? "text-xs cursor-pointer max-sm:min-h-9"
+                              : "text-xs opacity-55 cursor-pointer max-sm:min-h-9"
                         }
                       >
                         Instagram
@@ -1402,7 +1648,9 @@ export function BatchComposerClient({
                         className={
                           isLongForm
                             ? "text-xs opacity-45 cursor-not-allowed max-sm:min-h-9"
-                            : "text-xs cursor-pointer max-sm:min-h-9"
+                            : pendingPlatforms.includes("TIKTOK")
+                              ? "text-xs cursor-pointer max-sm:min-h-9"
+                              : "text-xs opacity-55 cursor-pointer max-sm:min-h-9"
                         }
                       >
                         TikTok
@@ -1420,14 +1668,17 @@ export function BatchComposerClient({
                               YouTube title variant (from metadata.md)
                             </Label>
                             <Select
-                              value={d.youtubeTitle}
+                              value={
+                                video.kit.titleVariants.find((v) => v === d.youtubeTitle.trim()) ??
+                                ""
+                              }
                               onValueChange={(val) => {
                                 if (!val) return;
                                 const idx = video.kit?.titleVariants.indexOf(val) ?? -1;
                                 const pairedThumb = findPairedThumb(idx);
                                 updateDraft(video.id, {
                                   youtubeTitle: val,
-                                  ...(pairedThumb ? { selectedThumbnailPath: pairedThumb } : {}),
+                                  ...(pairedThumb ? { youtubeThumbnailPath: pairedThumb } : {}),
                                 });
                               }}
                             >
@@ -1477,14 +1728,14 @@ export function BatchComposerClient({
                       {thumbVariants.length > 1 && (
                         <div className="space-y-1.5">
                           <Label className="text-xs font-bold">
-                            Thumbnail to upload (Bet A / B / C)
+                            YouTube thumbnail to upload (Bet A / B / C)
                           </Label>
                           <ThumbnailVariantPicker
                             variants={thumbVariants}
-                            selectedPath={d.selectedThumbnailPath}
+                            selectedPath={d.youtubeThumbnailPath}
                             onSelect={(nextPath) =>
                               updateDraft(video.id, {
-                                selectedThumbnailPath: nextPath,
+                                youtubeThumbnailPath: nextPath,
                                 youtubeUploadThumbnail: true,
                               })
                             }
@@ -1493,13 +1744,25 @@ export function BatchComposerClient({
                       )}
 
                       <div className="space-y-1.5">
-                        <Label htmlFor={`yt-desc-${video.id}`} className="text-xs font-bold">
-                          {isLongForm ? "YouTube video description" : "YouTube Shorts description"}
-                        </Label>
+                        <div className="flex items-baseline justify-between">
+                          <Label htmlFor={`yt-desc-${video.id}`} className="text-xs font-bold">
+                            {isLongForm ? "YouTube video description" : "YouTube Shorts description"}
+                          </Label>
+                          <span
+                            className={
+                              d.youtubeCaption.length > 5000
+                                ? "tabular-num font-mono text-xs font-bold text-destructive"
+                                : "tabular-num font-mono text-xs text-muted-foreground"
+                            }
+                          >
+                            {d.youtubeCaption.length} / 5000
+                          </span>
+                        </div>
                         <Textarea
                           id={`yt-desc-${video.id}`}
                           rows={4}
                           value={d.youtubeCaption}
+                          aria-invalid={d.youtubeCaption.length > 5000}
                           onChange={(e) =>
                             updateDraft(video.id, { youtubeCaption: e.target.value })
                           }
@@ -1542,14 +1805,17 @@ export function BatchComposerClient({
                               Facebook title variant (from metadata.md)
                             </Label>
                             <Select
-                              value={d.facebookTitle}
+                              value={
+                                video.kit.titleVariants.find((v) => v === d.facebookTitle.trim()) ??
+                                ""
+                              }
                               onValueChange={(val) => {
                                 if (!val) return;
                                 const idx = video.kit?.titleVariants.indexOf(val) ?? -1;
                                 const pairedThumb = findPairedThumb(idx);
                                 updateDraft(video.id, {
                                   facebookTitle: val,
-                                  ...(pairedThumb ? { selectedThumbnailPath: pairedThumb } : {}),
+                                  ...(pairedThumb ? { facebookThumbnailPath: pairedThumb } : {}),
                                 });
                               }}
                             >
@@ -1596,6 +1862,36 @@ export function BatchComposerClient({
                         </div>
                       </div>
 
+                      <div className="min-w-0 space-y-1.5">
+                        <Label htmlFor={`fb-mode-${video.id}`} className="text-xs font-bold">
+                          Facebook upload mode
+                        </Label>
+                        <Select
+                          items={FB_MODE_LABELS}
+                          value={d.facebookPostMode}
+                          onValueChange={(val) => {
+                            if (val === "REELS" || val === "VIDEO") {
+                              updateDraft(video.id, { facebookPostMode: val });
+                            }
+                          }}
+                        >
+                          <SelectTrigger
+                            id={`fb-mode-${video.id}`}
+                            className="bg-secondary-background text-foreground text-xs"
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="REELS">
+                              Facebook Reels API (strict 3 to 90s)
+                            </SelectItem>
+                            <SelectItem value="VIDEO">
+                              Page Video Fallback (&gt; 90s supported)
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+
                       {thumbVariants.length > 1 && d.facebookPostMode === "VIDEO" && (
                         <div className="space-y-1.5">
                           <Label className="text-xs font-bold">
@@ -1603,9 +1899,9 @@ export function BatchComposerClient({
                           </Label>
                           <ThumbnailVariantPicker
                             variants={thumbVariants}
-                            selectedPath={d.selectedThumbnailPath}
+                            selectedPath={d.facebookThumbnailPath}
                             onSelect={(nextPath) =>
-                              updateDraft(video.id, { selectedThumbnailPath: nextPath })
+                              updateDraft(video.id, { facebookThumbnailPath: nextPath })
                             }
                           />
                         </div>
@@ -1855,7 +2151,9 @@ export function BatchComposerClient({
                           }
                         />
                         <p className="text-[11px] text-muted-foreground">
-                          Lead with your primary search keyword in the first ~100 to 150 chars. Uploaded to TikTok Inbox Drafts when OAuth is connected (paste caption in TikTok app), or ready for 1-click copy in Assisted Mode.
+                          {d.tiktokPublishMode === "DIRECT_POST"
+                            ? "Lead with your primary search keyword in the first ~100 to 150 chars. Published directly via TikTok Direct Post with this caption."
+                            : "Lead with your primary search keyword in the first ~100 to 150 chars. Uploaded to TikTok Inbox Drafts when OAuth is connected (paste caption in TikTok app), or ready for 1-click copy in Assisted Mode."}
                         </p>
                       </div>
                     </TabsContent>
@@ -1896,37 +2194,7 @@ export function BatchComposerClient({
                         />
                       </div>
 
-                      <div className="grid gap-4 border-t-2 border-border pt-3 xl:grid-cols-2">
-                        <div className="min-w-0 space-y-1.5">
-                          <Label htmlFor={`fb-mode-${video.id}`} className="text-xs font-bold">
-                            Facebook upload mode
-                          </Label>
-                          <Select
-                            items={FB_MODE_LABELS}
-                            value={d.facebookPostMode}
-                            onValueChange={(val) => {
-                              if (val === "REELS" || val === "VIDEO") {
-                                updateDraft(video.id, { facebookPostMode: val });
-                              }
-                            }}
-                          >
-                            <SelectTrigger
-                              id={`fb-mode-${video.id}`}
-                              className="bg-secondary-background text-foreground text-xs"
-                            >
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="REELS">
-                                Facebook Reels API (strict 3 to 90s)
-                              </SelectItem>
-                              <SelectItem value="VIDEO">
-                                Page Video Fallback (&gt; 90s supported)
-                              </SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-
+                      <div className="border-t-2 border-border pt-3">
                         <div className="space-y-1.5">
                           <Label htmlFor={`attr-${video.id}`} className="text-xs font-bold">
                             Required audio attribution (CC BY 3.0)
@@ -2013,7 +2281,12 @@ export function BatchComposerClient({
           <Button
             size="sm"
             onClick={handleSubmit}
-            disabled={submitting || totalJobCount === 0}
+            disabled={
+              submitting ||
+              totalJobCount === 0 ||
+              totalBlockingErrorCount > 0 ||
+              exceedsBatchLimit
+            }
             className="cursor-pointer font-bold"
           >
             <Send className="size-3.5" aria-hidden="true" />

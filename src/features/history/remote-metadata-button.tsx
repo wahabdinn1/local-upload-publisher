@@ -81,6 +81,7 @@ export function RemoteMetadataButton({
 
   const isYouTube = platform === "YOUTUBE";
   const maxTitleLen = isYouTube ? 100 : 255;
+  const maxCaptionLen = isYouTube ? 5000 : 2200;
   const thumbVariants = useMemo<ThumbnailVariantOption[]>(
     () =>
       (kitDraft?.thumbnailVariants ?? []).filter(
@@ -148,10 +149,15 @@ export function RemoteMetadataButton({
 
   function loadKitDraft() {
     if (!kitDraft) return;
-    setTitle(kitDiff ? kitDiff.title.after : kitDraft.title);
+    const nextTitle = kitDiff ? kitDiff.title.after : kitDraft.title;
+    setTitle(nextTitle);
     setCaption(kitDraft.caption);
     if (isYouTube) {
       setTagsText(kitDraft.tags.join(", "));
+      const paired = findPairedThumbForTitle(nextTitle);
+      if (paired) {
+        setSelectedThumbPath(paired);
+      }
     }
   }
 
@@ -195,8 +201,8 @@ export function RemoteMetadataButton({
       toast.error("Description/caption cannot be empty.");
       return;
     }
-    if (cleanCaption.length > 5000) {
-      toast.error("Description exceeds 5,000 characters.");
+    if (cleanCaption.length > maxCaptionLen) {
+      toast.error(`Description exceeds ${maxCaptionLen.toLocaleString("en-US")} characters.`);
       return;
     }
 
@@ -241,7 +247,10 @@ export function RemoteMetadataButton({
         changelogEntry: data.changelogEntry,
       });
       setOpen(false);
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
+    } catch {
+      toast.error("Network error while updating live metadata.");
     } finally {
       setSaving(false);
     }
@@ -392,19 +401,19 @@ export function RemoteMetadataButton({
                   </Label>
                   <span
                     className={
-                      caption.length > 5000
+                      caption.length > maxCaptionLen
                         ? "tabular-num font-mono text-xs font-bold text-destructive"
                         : "tabular-num font-mono text-xs text-muted-foreground"
                     }
                   >
-                    {caption.length} / 5000
+                    {caption.length} / {maxCaptionLen}
                   </span>
                 </div>
                 <Textarea
                   id={`rm-desc-${jobId}`}
                   rows={5}
                   value={caption}
-                  aria-invalid={caption.length > 5000}
+                  aria-invalid={caption.length > maxCaptionLen}
                   onChange={(e) => setCaption(e.target.value)}
                 />
               </div>

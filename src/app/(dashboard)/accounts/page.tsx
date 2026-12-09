@@ -57,6 +57,7 @@ export default async function AccountsPage({
       status: a.status,
       scopes: a.scopes,
       expiresAt: a.expiresAt ? a.expiresAt.toISOString() : null,
+      hasRefreshToken: Boolean(a.refreshTokenCiphertext),
       customUrl,
       canSetCustomThumbnails,
       canCreateContent,
@@ -117,6 +118,7 @@ export default async function AccountsPage({
     <AccountsClient
       initialAccounts={initialAccounts}
       providers={providers}
+      initialNowIso={new Date().toISOString()}
       callbackStatus={{
         connected: params.connected,
         channel: params.channel,

@@ -80,6 +80,7 @@ export type VideoComparisonPoint = {
   FACEBOOK: number;
   INSTAGRAM: number;
   TIKTOK: number;
+  publishedPlatforms: Record<AnalyticsPlatform, boolean>;
   total: number;
 };
 
@@ -343,6 +344,15 @@ function formatMonthLabel(monthKey: string): string {
   return `${SHORT_MONTHS[monthIdx]} ${match[1]}`;
 }
 
+export function resolveTrendBucketKey(
+  dateKey: string,
+  granularity: TrendGranularity
+): string {
+  if (granularity === "daily") return dateKey;
+  if (granularity === "weekly") return getMondayDateKey(dateKey);
+  return dateKey.slice(0, 7);
+}
+
 /**
  * Rolls up cumulative daily metric snapshots into daily, weekly (Mon-Sun), or monthly buckets.
  * Because snapshots store cumulative lifetime totals per post, each bucket keeps the latest
@@ -441,6 +451,12 @@ export function buildVideoComparisonDataset(
       FACEBOOK: fb,
       INSTAGRAM: ig,
       TIKTOK: tt,
+      publishedPlatforms: {
+        YOUTUBE: row.platformMetrics.YOUTUBE !== null,
+        FACEBOOK: row.platformMetrics.FACEBOOK !== null,
+        INSTAGRAM: row.platformMetrics.INSTAGRAM !== null,
+        TIKTOK: row.platformMetrics.TIKTOK !== null,
+      },
       total:
         metric === "engagementRate"
           ? row.engagementRate
@@ -451,21 +467,62 @@ export function buildVideoComparisonDataset(
   return points;
 }
 
+export function sliceAnalyticsJobsForDateRange(
+  jobs: AnalyticsJobInput[],
+  cutoffDateKey: string | null
+): AnalyticsJobInput[] {
+  if (!cutoffDateKey) return jobs;
+  return jobs.map((job) => {
+    const sorted = [...job.snapshots].sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+    let baseline: MetricSnapshotPoint | null = null;
+    const inRange: MetricSnapshotPoint[] = [];
+    for (const snap of sorted) {
+      if (snap.dateKey < cutoffDateKey) {
+        baseline = snap;
+      } else {
+        inRange.push(snap);
+      }
+    }
+    if (inRange.length === 0) {
+      return { ...job, snapshots: [] };
+    }
+    if (!baseline) {
+      return { ...job, snapshots: inRange };
+    }
+    return {
+      ...job,
+      snapshots: inRange.map((snap) => ({
+        dateKey: snap.dateKey,
+        views: Math.max(0, snap.views - baseline.views),
+        likes: Math.max(0, snap.likes - baseline.likes),
+        comments: Math.max(0, snap.comments - baseline.comments),
+        shares: Math.max(0, snap.shares - baseline.shares),
+        saves: Math.max(0, snap.saves - baseline.saves),
+        reach: Math.max(0, snap.reach - baseline.reach),
+      })),
+    };
+  });
+}
+
 export function computeViewsPerDay(
   totalViews: number,
   firstPublishedAtIso: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  maxWindowDays?: number | null
 ): number {
   if (totalViews <= 0) return 0;
   const publishedMs = Date.parse(firstPublishedAtIso);
   if (!Number.isFinite(publishedMs)) return totalViews;
-  const ageDays = Math.max(1, (nowMs - publishedMs) / (24 * 60 * 60 * 1000));
+  const rawAgeDays = Math.max(1, (nowMs - publishedMs) / (24 * 60 * 60 * 1000));
+  const ageDays =
+    maxWindowDays && maxWindowDays > 0 ? Math.min(rawAgeDays, maxWindowDays) : rawAgeDays;
   return Math.round((totalViews / ageDays) * 10) / 10;
 }
 
 export function aggregateAnalyticsDashboard(
   jobs: AnalyticsJobInput[],
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  options?: { windowDays?: number | null }
 ): AnalyticsDashboardSummary {
   const byPlatform: Record<AnalyticsPlatform, PlatformAggregate> = {
     YOUTUBE: { ...emptyMetrics(), posts: 0, engagementRate: 0 },
@@ -640,7 +697,12 @@ export function aggregateAnalyticsDashboard(
   const videoLeaderboard = Array.from(videoMap.values())
     .map((row) => ({
       ...row,
-      viewsPerDay: computeViewsPerDay(row.totalViews, row.firstPublishedAtIso, nowMs),
+      viewsPerDay: computeViewsPerDay(
+        row.totalViews,
+        row.firstPublishedAtIso,
+        nowMs,
+        options?.windowDays
+      ),
       engagementRate: computeEngagementRate({
         views: row.totalViews,
         likes: row.totalLikes,

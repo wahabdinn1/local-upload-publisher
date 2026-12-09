@@ -33,6 +33,7 @@ import {
 import { KpiSparkline } from "@/components/kpi-sparkline";
 import { PlatformBadge } from "@/components/platform-badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   type ChartConfig,
   ChartContainer,
@@ -69,6 +70,7 @@ import {
   formatCompactNumber,
   groupDailySeriesByGranularity,
   type PlatformAggregate,
+  sliceAnalyticsJobsForDateRange,
   toJakartaDateKey,
   type TrendGranularity,
 } from "@/server/analytics/metrics";
@@ -451,7 +453,11 @@ const ViewsTrendChart = memo(function ViewsTrendChart({
               ? `First ${periodNoun}: ${formatCompactNumber(latestPoint.views)} total views`
               : `${deltaViews >= 0 ? "+" : ""}${formatCompactNumber(deltaViews)} views since ${prevPoint!.label}`}
           </span>
-          <TrendingUp className="size-3.5 shrink-0" aria-hidden="true" />
+          {deltaViews < 0 ? (
+            <TrendingDown className="size-3.5 shrink-0 text-destructive" aria-hidden="true" />
+          ) : (
+            <TrendingUp className="size-3.5 shrink-0" aria-hidden="true" />
+          )}
         </div>
         <span className="tabular-num text-muted-foreground">
           {grouped.length === 1
@@ -482,26 +488,41 @@ export function AnalyticsClient({
   const [pageSize, setPageSize] = useState<number>(10);
   const [page, setPage] = useState<number>(1);
   const [syncing, setSyncing] = useState(false);
+  const [selectedCompareIds, setSelectedCompareIds] = useState<string[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(initialLastSyncedAt);
   const [instagramInsightsLimited, setInstagramInsightsLimited] =
     useState<boolean>(initialIgLimited);
 
   const filteredJobs = useMemo(() => {
     const cutoffKey = getCutoffDateKey(dateRange);
-    return initialJobs
-      .filter((job) => platformFilter === "ALL" || job.platform === platformFilter)
-      .map((job) => ({
-        ...job,
-        snapshots: cutoffKey
-          ? job.snapshots.filter((snap) => snap.dateKey >= cutoffKey)
-          : job.snapshots,
-      }));
+    const byPlatform = initialJobs.filter(
+      (job) => platformFilter === "ALL" || job.platform === platformFilter
+    );
+    return sliceAnalyticsJobsForDateRange(byPlatform, cutoffKey);
   }, [initialJobs, platformFilter, dateRange]);
 
+  const windowDays = dateRange === "7d" ? 7 : dateRange === "30d" ? 30 : null;
+
   const summary = useMemo(
-    () => aggregateAnalyticsDashboard(filteredJobs),
-    [filteredJobs]
+    () => aggregateAnalyticsDashboard(filteredJobs, undefined, { windowDays }),
+    [filteredJobs, windowDays]
   );
+
+  const visiblePlatformColumns: readonly AnalyticsPlatform[] = useMemo(
+    () => (platformFilter === "ALL" ? ANALYTICS_PLATFORMS : [platformFilter]),
+    [platformFilter]
+  );
+
+  function toggleCompareSelect(videoId: string) {
+    setSelectedCompareIds((prev) => {
+      if (prev.includes(videoId)) return prev.filter((id) => id !== videoId);
+      if (prev.length >= 4) {
+        toast.info("Select up to 4 videos at a time to compare.");
+        return prev;
+      }
+      return [...prev, videoId];
+    });
+  }
 
   const sortedLeaderboard = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -568,6 +589,7 @@ export function AnalyticsClient({
         failedJobs?: number;
         instagramInsightsLimited?: boolean;
         syncedAt?: string;
+        errors?: string[];
         error?: string;
       };
       if (!res.ok) {
@@ -578,12 +600,21 @@ export function AnalyticsClient({
       if (typeof data.instagramInsightsLimited === "boolean") {
         setInstagramInsightsLimited(data.instagramInsightsLimited);
       }
-      toast.success(
-        `Synced metrics for ${data.syncedJobs ?? 0} published posts${
-          data.failedJobs ? ` (${data.failedJobs} skipped)` : ""
-        }.`
-      );
+      const synced = data.syncedJobs ?? 0;
+      const failed = data.failedJobs ?? 0;
+      const firstErr = data.errors?.[0];
+      if (synced === 0 && (failed > 0 || firstErr)) {
+        toast.error(firstErr ?? `Metrics sync failed for ${failed} posts.`);
+      } else if (failed > 0 || (data.errors && data.errors.length > 0)) {
+        toast.warning(
+          `Synced ${synced} posts, ${failed} skipped.${firstErr ? ` ${firstErr}` : ""}`
+        );
+      } else {
+        toast.success(`Synced metrics for ${synced} published posts.`);
+      }
       router.refresh();
+    } catch {
+      toast.error("Network error while syncing metrics.");
     } finally {
       setSyncing(false);
     }
@@ -619,11 +650,18 @@ export function AnalyticsClient({
     const commentsSpark = summary.dailySeries.map((p) => p.comments);
     const engagementSpark = summary.dailySeries.map((p) => computeEngagementRate(p));
 
+    const rangeDetail =
+      dateRange === "7d"
+        ? "Last 7d growth"
+        : dateRange === "30d"
+          ? "Last 30d growth"
+          : "All-time";
+
     return [
       {
         label: "Total views",
         value: formatCompactNumber(summary.totals.views),
-        detail: `${summary.totals.posts} published ${summary.totals.posts === 1 ? "post" : "posts"}`,
+        detail: `${rangeDetail} · ${summary.totals.posts} ${summary.totals.posts === 1 ? "post" : "posts"}`,
         spark: viewsSpark,
         sparkFill: "var(--chart-5)",
         delta: computeSeriesDelta(viewsSpark),
@@ -656,7 +694,7 @@ export function AnalyticsClient({
         delta: computeSeriesDelta(engagementSpark),
       },
     ];
-  }, [summary]);
+  }, [summary, dateRange]);
 
   return (
     <div className="space-y-8">
@@ -683,11 +721,23 @@ export function AnalyticsClient({
             variant="neutral"
             size="sm"
             nativeButton={false}
-            render={<Link href="/analytics/compare" />}
+            render={
+              <Link
+                href={
+                  selectedCompareIds.length > 0
+                    ? `/analytics/compare?videos=${encodeURIComponent(selectedCompareIds.join(","))}`
+                    : "/analytics/compare"
+                }
+              />
+            }
             className="font-bold"
           >
             <GitCompareArrows className="size-4" aria-hidden="true" />
-            <span>Compare videos</span>
+            <span>
+              {selectedCompareIds.length > 0
+                ? `Compare selected (${selectedCompareIds.length})`
+                : "Compare videos"}
+            </span>
           </Button>
           <Button
             type="button"
@@ -721,7 +771,10 @@ export function AnalyticsClient({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setPlatformFilter(tab.id)}
+                onClick={() => {
+                  setPlatformFilter(tab.id);
+                  setPage(1);
+                }}
                 className={
                   active
                     ? "h-8 max-sm:h-9 rounded-base border-2 border-border bg-main px-3 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
@@ -747,7 +800,10 @@ export function AnalyticsClient({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                onClick={() => setDateRange(tab.id)}
+                onClick={() => {
+                  setDateRange(tab.id);
+                  setPage(1);
+                }}
                 className={
                   active
                     ? "h-8 max-sm:h-9 rounded-base border-2 border-border bg-main px-3 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
@@ -795,6 +851,11 @@ export function AnalyticsClient({
                 {card.label}
               </span>
               <span
+                title={
+                  card.delta.neutral
+                    ? "Latest recorded snapshot"
+                    : "Change vs previous recorded sync day"
+                }
                 className={
                   card.delta.neutral
                     ? "pill-neutral inline-flex items-center gap-1 rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap"
@@ -855,14 +916,7 @@ export function AnalyticsClient({
                     type="button"
                     role="tab"
                     aria-selected={active}
-                    onClick={() => {
-                      setTrendGranularity(tab.id);
-                      if (tab.id === "weekly" && dateRange === "7d") {
-                        setDateRange("30d");
-                      } else if (tab.id === "monthly" && dateRange !== "ALL") {
-                        setDateRange("ALL");
-                      }
-                    }}
+                    onClick={() => setTrendGranularity(tab.id)}
                     className={
                       active
                         ? "h-7 max-sm:h-9 rounded-base border-2 border-border bg-main px-2.5 text-xs font-bold text-main-foreground cursor-pointer whitespace-nowrap"
@@ -961,13 +1015,16 @@ export function AnalyticsClient({
               <p className="text-xs text-muted-foreground">
                 {searchQuery.trim()
                   ? "Clear the search box to see all published videos."
-                  : "Publish reels via Batch Compose, then click Sync metrics to track cross-platform performance."}
+                  : "Publish videos via Batch Compose, then click Sync metrics to track cross-platform performance."}
               </p>
             </div>
           ) : (
             <Table className="border-0">
               <TableHeader>
                 <TableRow className="table-head-wash">
+                  <TableHead className="w-8 px-2 text-center font-heading font-bold text-foreground">
+                    <span className="sr-only">Compare</span>
+                  </TableHead>
                   <TableHead className="w-8 px-2 text-center font-heading font-bold text-foreground">
                     #
                   </TableHead>
@@ -993,30 +1050,21 @@ export function AnalyticsClient({
                       {renderSortIcon("firstPublishedAtIso")}
                     </button>
                   </TableHead>
-                  <TableHead
-                    title="YouTube views"
-                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
-                  >
-                    YT
-                  </TableHead>
-                  <TableHead
-                    title="Facebook views"
-                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
-                  >
-                    FB
-                  </TableHead>
-                  <TableHead
-                    title="Instagram views"
-                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
-                  >
-                    IG
-                  </TableHead>
-                  <TableHead
-                    title="TikTok views"
-                    className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
-                  >
-                    TT
-                  </TableHead>
+                  {visiblePlatformColumns.map((platform) => (
+                    <TableHead
+                      key={platform}
+                      title={`${PLATFORM_LABELS[platform]} views`}
+                      className="px-2 text-right font-heading font-bold text-foreground whitespace-nowrap"
+                    >
+                      {platform === "YOUTUBE"
+                        ? "YT"
+                        : platform === "FACEBOOK"
+                          ? "FB"
+                          : platform === "INSTAGRAM"
+                            ? "IG"
+                            : "TT"}
+                    </TableHead>
+                  ))}
                   <TableHead
                     aria-sort={
                       sortBy === "totalViews"
@@ -1107,6 +1155,13 @@ export function AnalyticsClient({
               <TableBody>
                 {pagedLeaderboard.map((row, idx) => (
                   <TableRow key={row.videoId} className="row-interactive bg-secondary-background">
+                    <TableCell className="w-8 px-2 py-2.5 text-center">
+                      <Checkbox
+                        checked={selectedCompareIds.includes(row.videoId)}
+                        onCheckedChange={() => toggleCompareSelect(row.videoId)}
+                        aria-label={`Select ${row.videoTitle} for comparison`}
+                      />
+                    </TableCell>
                     <TableCell className="tabular-num px-2 py-2.5 text-center font-mono text-xs font-bold text-muted-foreground">
                       {pageStartIndex + idx + 1}
                     </TableCell>
@@ -1157,7 +1212,7 @@ export function AnalyticsClient({
                     <TableCell className="tabular-num px-2 py-2.5 text-xs font-bold text-foreground whitespace-nowrap">
                       {formatPublishedDateWib(row.firstPublishedAtIso)}
                     </TableCell>
-                    {ANALYTICS_PLATFORMS.map((platform) => {
+                    {visiblePlatformColumns.map((platform) => {
                       const val = row.platformViews[platform];
                       const url = row.platformUrls[platform];
                       return (

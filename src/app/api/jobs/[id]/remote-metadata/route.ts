@@ -14,6 +14,7 @@ import {
   computeMetadataDiff,
   type MetadataChangelogEntry,
   type RemoteEditablePlatform,
+  resolveKitExperimentLabels,
 } from "@/features/history/metadata-sync";
 import { updateFacebookVideoMetadata } from "@/server/platforms/facebook";
 import { sanitizeYouTubeTags, updateYouTubeVideoMetadata } from "@/server/platforms/youtube";
@@ -226,6 +227,17 @@ export async function POST(
     ...diff.changedFields,
     ...(thumbnailUploaded ? (["thumbnail"] as const) : []),
   ];
+  const prevThumbRel =
+    typeof currentOpts.thumbnailPath === "string" ? currentOpts.thumbnailPath : null;
+  const beforeLabels = resolveKitExperimentLabels(job.video.importedKitJson, {
+    title: job.title,
+    thumbnailPath: prevThumbRel,
+  });
+  const afterLabels = resolveKitExperimentLabels(job.video.importedKitJson, {
+    title: cleanTitle,
+    thumbnailPath: thumbnailUploaded ? chosenThumbRel : prevThumbRel,
+  });
+
   const nowIso = new Date().toISOString();
   const changelogEntry: MetadataChangelogEntry = {
     updatedAt: nowIso,
@@ -235,12 +247,22 @@ export async function POST(
       title: job.title,
       caption: job.caption,
       ...(isYouTube ? { tags: prevTags } : {}),
+      ...(thumbnailUploaded && beforeLabels.thumbnailVariantLabel
+        ? { thumbnailLabel: beforeLabels.thumbnailVariantLabel }
+        : {}),
     },
     after: {
       title: cleanTitle,
       caption: cleanCaption,
       ...(isYouTube ? { tags: nextTags ?? prevTags } : {}),
+      ...(thumbnailUploaded && afterLabels.thumbnailVariantLabel
+        ? { thumbnailLabel: afterLabels.thumbnailVariantLabel }
+        : {}),
     },
+    ...(afterLabels.titleVariantLabel ? { titleVariantLabel: afterLabels.titleVariantLabel } : {}),
+    ...(thumbnailUploaded && afterLabels.thumbnailVariantLabel
+      ? { thumbnailVariantLabel: afterLabels.thumbnailVariantLabel }
+      : {}),
     ...(thumbnailNote ? { note: thumbnailNote } : {}),
   };
 

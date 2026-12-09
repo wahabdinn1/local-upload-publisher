@@ -1,7 +1,9 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
+import { toast } from "sonner";
 import {
   BarChart3,
   CalendarDays,
@@ -40,7 +42,7 @@ import {
 const NAV_PRIMARY = [
   { title: "Overview", href: "/", icon: LayoutDashboard },
   { title: "Library", href: "/library", icon: Film },
-  { title: "Batch Compose", href: "/compose", icon: Send },
+  { title: "Batch compose", href: "/compose", icon: Send },
   { title: "Queue", href: "/queue", icon: Clock },
   { title: "Calendar", href: "/calendar", icon: CalendarDays },
   { title: "Analytics", href: "/analytics", icon: BarChart3 },
@@ -57,13 +59,15 @@ export type SidebarCounts = {
   queue?: number;
   history?: number;
   accounts?: number;
+  accountsWarning?: boolean;
 };
 
 export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { state, toggleSidebar } = useSidebar();
-  const isCollapsed = state === "collapsed";
+  const { state, isMobile, setOpenMobile, toggleSidebar } = useSidebar();
+  const isCollapsed = state === "collapsed" && !isMobile;
+  const [signingOut, setSigningOut] = useState(false);
 
   const countByHref: Record<string, number | undefined> = {
     "/library": counts?.library,
@@ -73,9 +77,22 @@ export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
   };
 
   async function handleLogout() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
-    router.refresh();
+    if (signingOut) return;
+    setSigningOut(true);
+    try {
+      const res = await fetch("/api/auth/logout", { method: "POST" });
+      if (!res.ok) {
+        toast.error("Failed to sign out.");
+        return;
+      }
+      if (isMobile) setOpenMobile(false);
+      router.push("/login");
+      router.refresh();
+    } catch {
+      toast.error("Could not reach the local server.");
+    } finally {
+      setSigningOut(false);
+    }
   }
 
   function renderItems(items: typeof NAV_PRIMARY) {
@@ -85,18 +102,34 @@ export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
           ? pathname === "/"
           : pathname === item.href || pathname.startsWith(`${item.href}/`);
       const badgeCount = countByHref[item.href];
+      const showAccountsWarn = item.href === "/accounts" && counts?.accountsWarning;
       return (
         <SidebarMenuItem key={item.href}>
           <SidebarMenuButton
             isActive={isActive}
             tooltip={item.title}
-            render={<Link href={item.href} />}
+            render={
+              <Link
+                href={item.href}
+                onClick={() => {
+                  if (isMobile) setOpenMobile(false);
+                }}
+              />
+            }
             className="h-9 font-bold group-data-[collapsible=icon]:size-10! group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0!"
           >
             <item.icon className="size-4 shrink-0" aria-hidden="true" />
             <span className="min-w-0 flex-1 truncate group-data-[collapsible=icon]:hidden">
               {item.title}
             </span>
+            {showAccountsWarn && (
+              <span
+                title="One or more accounts need reconnect"
+                className="pill-error rounded-base px-1.5 py-0.5 text-[10px] leading-none font-bold group-data-[collapsible=icon]:hidden"
+              >
+                !
+              </span>
+            )}
             {typeof badgeCount === "number" && badgeCount > 0 && (
               <span
                 className={
@@ -143,7 +176,13 @@ export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
           </Tooltip>
         ) : (
           <>
-            <Link href="/" className="flex min-w-0 items-center gap-2.5">
+            <Link
+              href="/"
+              onClick={() => {
+                if (isMobile) setOpenMobile(false);
+              }}
+              className="flex min-w-0 items-center gap-2.5"
+            >
               <div className="flex size-9 shrink-0 items-center justify-center rounded-base border-2 border-border bg-main text-main-foreground font-heading text-sm font-bold shadow-[2px_2px_0px_0px_var(--border)]">
                 HP
               </div>
@@ -201,6 +240,7 @@ export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
           type="button"
           variant="neutral"
           size="sm"
+          disabled={signingOut}
           onClick={handleLogout}
           aria-label="Sign out"
           title="Sign out"
@@ -208,7 +248,7 @@ export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
         >
           <LogOut className="size-4 shrink-0" aria-hidden="true" />
           <span className="group-data-[collapsible=icon]:hidden whitespace-nowrap">
-            Sign out
+            {signingOut ? "Signing out…" : "Sign out"}
           </span>
         </Button>
       </SidebarFooter>

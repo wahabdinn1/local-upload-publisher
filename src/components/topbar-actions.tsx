@@ -8,18 +8,14 @@ import { FolderSync, Plus, RefreshCw } from "lucide-react";
 import { NotificationBell } from "@/components/notification-bell";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { Button } from "@/components/ui/button";
-import type { ActionableNotificationsPayload } from "@/server/notifications";
 
-export function TopbarActions({
-  initialNotifications,
-}: {
-  initialNotifications: ActionableNotificationsPayload;
-}) {
+export function TopbarActions() {
   const pathname = usePathname();
   const router = useRouter();
   const [syncing, setSyncing] = useState(false);
   const isComposePage = pathname === "/compose";
-  const pageHasPrimaryComposeCta = pathname === "/" || pathname === "/queue";
+  const emphasizeComposeCta =
+    pathname === "/library" || pathname === "/calendar" || pathname === "/history";
 
   async function handleSyncProjects() {
     if (syncing) return;
@@ -55,6 +51,7 @@ export function TopbarActions({
       } else {
         toast.info(`All ${data.checked ?? 0} projects are already up to date.`);
       }
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
     } catch {
       toast.error("Network error while syncing projects.");
@@ -66,7 +63,7 @@ export function TopbarActions({
   return (
     <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
       <ThemeToggle />
-      <NotificationBell initialData={initialNotifications} />
+      <NotificationBell />
       <Button
         type="button"
         variant="neutral"
@@ -101,7 +98,7 @@ export function TopbarActions({
       </Button>
       {!isComposePage && (
         <Button
-          variant={pageHasPrimaryComposeCta ? "neutral" : "default"}
+          variant={emphasizeComposeCta ? "default" : "neutral"}
           size="sm"
           nativeButton={false}
           render={<Link href="/compose" />}
