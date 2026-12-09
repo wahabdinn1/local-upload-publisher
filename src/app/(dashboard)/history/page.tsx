@@ -2,6 +2,7 @@ import { HistoryClient, type HistoryJobItem } from "@/features/history/history-c
 import {
   extractKitDraftForPlatform,
   readMetadataChangelog,
+  readMetadataUpdatedAt,
 } from "@/features/history/metadata-sync";
 import { resolveAllowedThumbnailRelPath } from "@/features/hubz-importer/parser";
 import { prisma } from "@/lib/prisma";
@@ -145,7 +146,19 @@ function readSelectedThumbnailPath(
   }
 }
 
-export default async function HistoryPage() {
+export default async function HistoryPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ status?: string }>;
+}) {
+  const params = await searchParams;
+  const initialStatus =
+    params.status === "PUBLISHED" ||
+    params.status === "PLATFORM_SCHEDULED" ||
+    params.status === "DRIFT" ||
+    params.status === "FAILED"
+      ? params.status
+      : "ALL";
   const jobs = await prisma.publishJob.findMany({
     where: {
       status: { in: ["PUBLISHED", "PLATFORM_SCHEDULED", "FAILED", "CANCELLED"] },
@@ -163,6 +176,7 @@ export default async function HistoryPage() {
           height: true,
           thumbnail16x9Path: true,
           thumbnail9x16Path: true,
+          updatedAt: true,
         },
       },
     },
@@ -210,6 +224,8 @@ export default async function HistoryPage() {
         job.platform,
         displayTitle
       ),
+      kitUpdatedAtIso: job.video.updatedAt.toISOString(),
+      metadataUpdatedAtIso: readMetadataUpdatedAt(job.platformOptionsJson),
       changelog: readMetadataChangelog(job.platformOptionsJson),
       tikTokModeBadge:
         job.platform === "TIKTOK" && job.status === "PUBLISHED" && !job.publishedUrl
@@ -223,5 +239,5 @@ export default async function HistoryPage() {
     };
   });
 
-  return <HistoryClient initialJobs={serialized} />;
+  return <HistoryClient initialJobs={serialized} initialStatusFilter={initialStatus} />;
 }

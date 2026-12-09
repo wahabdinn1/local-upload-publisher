@@ -120,9 +120,22 @@ export function LibraryClient({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [videos, setVideos] = useState<LibraryVideoItem[]>(initialVideos);
   const [scan, setScan] = useState<ScanResult>(initialScan);
+  const [prevInitialVideos, setPrevInitialVideos] = useState(initialVideos);
+  const [prevInitialScan, setPrevInitialScan] = useState(initialScan);
   const [selectedSlugs, setSelectedSlugs] = useState<string[]>(
     initialScan.projects.filter((p) => !p.alreadyImported).map((p) => p.slug)
   );
+  if (initialVideos !== prevInitialVideos) {
+    setPrevInitialVideos(initialVideos);
+    setVideos(initialVideos);
+  }
+  if (initialScan !== prevInitialScan) {
+    setPrevInitialScan(initialScan);
+    setScan(initialScan);
+    setSelectedSlugs(
+      initialScan.projects.filter((p) => !p.alreadyImported).map((p) => p.slug)
+    );
+  }
   const [selectedVideoIds, setSelectedVideoIds] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
   const [refreshingSlug, setRefreshingSlug] = useState<string | null>(null);

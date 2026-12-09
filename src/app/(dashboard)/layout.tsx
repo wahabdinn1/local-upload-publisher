@@ -5,6 +5,7 @@ import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/ui/s
 import { requirePageAuth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { isTimestampRecent } from "@/lib/time";
+import { loadActionableNotifications } from "@/server/notifications";
 
 export const dynamic = "force-dynamic";
 
@@ -15,30 +16,36 @@ export default async function DashboardLayout({
 }) {
   await requirePageAuth();
 
-  const [heartbeat, libraryCount, queueCount, historyCount, accountsCount] = await Promise.all([
-    prisma.workerHeartbeat.findUnique({ where: { id: "primary" } }).catch(() => null),
-    prisma.video.count().catch(() => 0),
-    prisma.publishJob
-      .count({
-        where: {
-          status: {
-            in: [
-              "SCHEDULED",
-              "READY",
-              "PROCESSING",
-              "RETRY_WAIT",
-              "PLATFORM_SCHEDULED",
-              "ACTION_REQUIRED",
-            ],
+  const [heartbeat, libraryCount, queueCount, historyCount, accountsCount, initialNotifications] =
+    await Promise.all([
+      prisma.workerHeartbeat.findUnique({ where: { id: "primary" } }).catch(() => null),
+      prisma.video.count().catch(() => 0),
+      prisma.publishJob
+        .count({
+          where: {
+            status: {
+              in: [
+                "SCHEDULED",
+                "READY",
+                "PROCESSING",
+                "RETRY_WAIT",
+                "PLATFORM_SCHEDULED",
+                "ACTION_REQUIRED",
+              ],
+            },
           },
-        },
-      })
-      .catch(() => 0),
-    prisma.publishJob
-      .count({ where: { status: { in: ["PUBLISHED", "FAILED"] } } })
-      .catch(() => 0),
-    prisma.connectedAccount.count({ where: { status: "CONNECTED" } }).catch(() => 0),
-  ]);
+        })
+        .catch(() => 0),
+      prisma.publishJob
+        .count({ where: { status: { in: ["PUBLISHED", "FAILED"] } } })
+        .catch(() => 0),
+      prisma.connectedAccount.count({ where: { status: "CONNECTED" } }).catch(() => 0),
+      loadActionableNotifications().catch(() => ({
+        totalCount: 0,
+        items: [],
+        generatedAt: new Date().toISOString(),
+      })),
+    ]);
   const workerOnline = isTimestampRecent(heartbeat?.lastSeenAt);
 
   return (
@@ -85,7 +92,7 @@ export default async function DashboardLayout({
             </div>
           </div>
 
-          <TopbarActions />
+          <TopbarActions initialNotifications={initialNotifications} />
         </header>
 
         <main id="main-content" className="min-w-0 w-full max-w-[1400px] mx-auto px-4 py-6 sm:px-6 lg:px-7 lg:py-8">

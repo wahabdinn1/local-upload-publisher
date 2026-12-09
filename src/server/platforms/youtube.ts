@@ -6,6 +6,9 @@ import { promisify } from "node:util";
 import { DEFAULT_API_TIMEOUT_MS, fetchWithTimeout, UPLOAD_CHUNK_TIMEOUT_MS } from "@/lib/http";
 import { getValidGoogleAccessToken, YOUTUBE_CAPTION_SCOPE } from "@/lib/oauth/google";
 import { prisma } from "@/lib/prisma";
+import { sanitizeYouTubeTags } from "@/lib/youtube-tags";
+
+export { sanitizeYouTubeTags };
 import { classifyHttpErrorRetryable, PlatformApiError } from "../publishing/retry";
 import { isLongFormDuration, validateForPlatform } from "../publishing/validation";
 import type { PlatformAdapter, PublishInput, PublishResult } from "./types";
@@ -41,23 +44,6 @@ export type YouTubeUploadMetadata = {
   };
   isFutureSchedule: boolean;
 };
-
-export function sanitizeYouTubeTags(rawTags: unknown): string[] {
-  if (!Array.isArray(rawTags)) return [];
-  const clean: string[] = [];
-  let totalChars = 0;
-  for (const item of rawTags) {
-    if (typeof item !== "string") continue;
-    const tag = item.trim().replace(/[<>]/g, "");
-    if (!tag) continue;
-    // YouTube counts commas/quotes roughly; reserve +2 chars per tag for safety within 500-char cap.
-    const nextCost = totalChars + tag.length + (clean.length > 0 ? 2 : 0);
-    if (nextCost > 480) break;
-    clean.push(tag);
-    totalChars = nextCost;
-  }
-  return clean;
-}
 
 export function mergeCaptionWithAttribution(
   caption: string,

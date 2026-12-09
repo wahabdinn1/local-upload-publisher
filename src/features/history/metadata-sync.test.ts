@@ -4,6 +4,7 @@ import {
   appendMetadataChangelog,
   computeMetadataDiff,
   extractKitDraftForPlatform,
+  isKitDriftActionable,
   readMetadataChangelog,
   type MetadataChangelogEntry,
 } from "./metadata-sync";
@@ -134,4 +135,47 @@ test("appendMetadataChangelog prepends newest entry, caps history length, and re
   assert.equal(parsed.length, 2);
   assert.equal(parsed[0].updatedAt, "2026-12-05T11:00:00.000Z");
   assert.equal(parsed[1].updatedAt, "2026-12-05T10:00:00.000Z");
+});
+
+test("computeMetadataDiff applies YouTube 480-char tag cap so sanitized live tags do not loop as drift", () => {
+  const longTags = Array.from({ length: 18 }, (_, i) => `jalan kaki tiga puluh menit tag ${i + 1}`);
+  const kitJson = JSON.stringify({
+    projectTitle: "Test",
+    titleVariants: ["Test"],
+    youtubeCaption: "Desc",
+    youtubeTags: longTags,
+  });
+  const draft = extractKitDraftForPlatform(kitJson, "YOUTUBE")!;
+  assert.ok(draft.tags.length < longTags.length);
+
+  const diff = computeMetadataDiff(
+    { title: "Test", caption: "Desc", tags: draft.tags },
+    { title: "Test", caption: "Desc", tags: longTags },
+    "YOUTUBE"
+  );
+  assert.equal(diff.hasChanges, false);
+  assert.equal(diff.tags.changed, false);
+});
+
+test("isKitDriftActionable clears drift when live post was edited after latest kit update", () => {
+  const diff = computeMetadataDiff(
+    { title: "Test", caption: "Custom live caption", tags: [] },
+    { title: "Test", caption: "Kit caption", tags: [] },
+    "YOUTUBE"
+  );
+  assert.equal(diff.hasChanges, true);
+  assert.equal(
+    isKitDriftActionable(diff, {
+      metadataUpdatedAtIso: "2026-12-09T05:08:00.000Z",
+      kitUpdatedAtIso: "2026-12-09T04:54:00.000Z",
+    }),
+    false
+  );
+  assert.equal(
+    isKitDriftActionable(diff, {
+      metadataUpdatedAtIso: "2026-12-09T04:50:00.000Z",
+      kitUpdatedAtIso: "2026-12-09T04:54:00.000Z",
+    }),
+    true
+  );
 });

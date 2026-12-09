@@ -14,7 +14,7 @@ const importRequestSchema = z.object({
 
 const refreshRequestSchema = z.object({
   slugs: z.array(z.string().min(1)).optional(),
-  action: z.enum(["refresh", "reclaim-duplicates"]).optional(),
+  action: z.enum(["refresh", "reclaim-duplicates", "sync-all"]).optional(),
 });
 
 export async function GET() {
@@ -58,6 +58,30 @@ export async function PATCH(request: Request) {
   if (parsed.data.action === "reclaim-duplicates") {
     const result = await reclaimDuplicateHubzMedia();
     return NextResponse.json(result);
+  }
+
+  if (parsed.data.action === "sync-all") {
+    const scan = await scanHubzProjects();
+    const unimportedSlugs = scan.projects
+      .filter((p) => !p.alreadyImported)
+      .map((p) => p.slug);
+    let imported = 0;
+    let importErrors = 0;
+    if (unimportedSlugs.length > 0) {
+      const importResults = await importHubzProjects(unimportedSlugs);
+      imported = importResults.filter((r) => r.status === "imported").length;
+      importErrors = importResults.filter((r) => r.status === "error").length;
+    }
+    const refreshSummary = await refreshImportedHubzMetadata(undefined, {
+      skipUnchangedMtime: true,
+    });
+    return NextResponse.json({
+      imported,
+      importErrors,
+      updated: refreshSummary.updated,
+      checked: refreshSummary.checked,
+      missing: refreshSummary.missing,
+    });
   }
 
   const isBulkSync = !parsed.data.slugs || parsed.data.slugs.length === 0;

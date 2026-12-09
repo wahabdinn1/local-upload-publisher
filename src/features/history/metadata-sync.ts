@@ -1,5 +1,6 @@
 import type { HubzThumbnailVariant, ParsedHubzKit } from "@/features/hubz-importer/parser";
 import { safeJsonParse } from "@/lib/utils";
+import { sanitizeYouTubeTags } from "@/lib/youtube-tags";
 
 export type RemoteEditablePlatform = "YOUTUBE" | "FACEBOOK";
 
@@ -43,11 +44,7 @@ function normalizeText(value: string | null | undefined): string {
 }
 
 function normalizeTags(tags: unknown): string[] {
-  if (!Array.isArray(tags)) return [];
-  return tags
-    .filter((t): t is string => typeof t === "string")
-    .map((t) => t.trim())
-    .filter(Boolean);
+  return sanitizeYouTubeTags(tags);
 }
 
 export function extractKitDraftForPlatform(
@@ -169,6 +166,42 @@ export function readMetadataChangelog(
         Array.isArray((item as MetadataChangelogEntry).fields)
     )
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+}
+
+export function readMetadataUpdatedAt(
+  platformOptionsJson: string | null | undefined
+): string | null {
+  const parsed = safeJsonParse<{ metadataUpdatedAt?: unknown }>(platformOptionsJson);
+  if (typeof parsed?.metadataUpdatedAt === "string" && parsed.metadataUpdatedAt.trim()) {
+    return parsed.metadataUpdatedAt.trim();
+  }
+  return null;
+}
+
+/**
+ * Returns true when a kit diff should trigger "Needs sync" badges and header
+ * notifications. If the user already edited/synced this live post at or after
+ * the latest kit update (`metadataUpdatedAt >= kitUpdatedAt`), intentional
+ * manual customizations are respected until the local kit changes again.
+ */
+export function isKitDriftActionable(
+  diff: MetadataDiff | null | undefined,
+  timestamps?: {
+    metadataUpdatedAtIso?: string | null;
+    kitUpdatedAtIso?: string | null;
+  }
+): boolean {
+  if (!diff?.hasChanges) return false;
+  const metaMs = timestamps?.metadataUpdatedAtIso
+    ? Date.parse(timestamps.metadataUpdatedAtIso)
+    : Number.NaN;
+  const kitMs = timestamps?.kitUpdatedAtIso
+    ? Date.parse(timestamps.kitUpdatedAtIso)
+    : Number.NaN;
+  if (Number.isFinite(metaMs) && Number.isFinite(kitMs) && metaMs >= kitMs) {
+    return false;
+  }
+  return true;
 }
 
 export function appendMetadataChangelog(

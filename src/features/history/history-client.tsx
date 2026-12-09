@@ -51,6 +51,7 @@ import { formatJakartaDateTime } from "@/lib/time";
 import { MetadataDiffBlocks } from "./metadata-diff-blocks";
 import {
   computeMetadataDiff,
+  isKitDriftActionable,
   type KitMetadataDraft,
   type MetadataChangelogEntry,
   type MetadataFieldKey,
@@ -76,6 +77,8 @@ export type HistoryJobItem = {
   hasLocalThumbnail: boolean;
   youtubeTags: string[];
   kitDraft: KitMetadataDraft | null;
+  kitUpdatedAtIso?: string | null;
+  metadataUpdatedAtIso?: string | null;
   changelog: MetadataChangelogEntry[];
   tikTokModeBadge: { label: string; title: string } | null;
   commentBadge: { label: string; cls: string; muted?: boolean; title?: string } | null;
@@ -104,11 +107,22 @@ const PLATFORM_TABS: Array<{ id: PlatformTab; label: string }> = [
   { id: "TIKTOK", label: "TikTok" },
 ];
 
-export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }) {
+export function HistoryClient({
+  initialJobs,
+  initialStatusFilter = "ALL",
+}: {
+  initialJobs: HistoryJobItem[];
+  initialStatusFilter?: StatusFilter;
+}) {
   const router = useRouter();
   const [jobs, setJobs] = useState<HistoryJobItem[]>(initialJobs);
   const [platformTab, setPlatformTab] = useState<PlatformTab>("ALL");
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("ALL");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>(initialStatusFilter);
+  const [prevStatusParam, setPrevStatusParam] = useState<StatusFilter>(initialStatusFilter);
+  if (initialStatusFilter !== prevStatusParam) {
+    setPrevStatusParam(initialStatusFilter);
+    setStatusFilter(initialStatusFilter);
+  }
   const [search, setSearch] = useState("");
   const [syncingKits, setSyncingKits] = useState(false);
   const [changelogTarget, setChangelogTarget] = useState<HistoryJobItem | null>(null);
@@ -141,7 +155,7 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
         Boolean(job.remotePostId) &&
         (job.status === "PUBLISHED" || job.status === "PLATFORM_SCHEDULED");
 
-      const kitDiff =
+      const rawKitDiff =
         canRemoteEdit && job.kitDraft
           ? computeMetadataDiff(
               {
@@ -153,6 +167,12 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
               job.platform as "YOUTUBE" | "FACEBOOK"
             )
           : null;
+      const kitDiff = isKitDriftActionable(rawKitDiff, {
+        metadataUpdatedAtIso: job.metadataUpdatedAtIso,
+        kitUpdatedAtIso: job.kitUpdatedAtIso,
+      })
+        ? rawKitDiff
+        : null;
 
       return { job, canRemoteEdit, kitDiff };
     });
@@ -344,6 +364,8 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
                       displayTitle: entryUpdate.title || item.displayTitle,
                       caption: entryUpdate.caption,
                       youtubeTags: entryUpdate.tags ?? item.youtubeTags,
+                      metadataUpdatedAtIso:
+                        entryUpdate.changelogEntry?.updatedAt ?? new Date().toISOString(),
                       changelog: entryUpdate.changelogEntry
                         ? [entryUpdate.changelogEntry, ...item.changelog]
                         : item.changelog,
@@ -988,6 +1010,9 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
                                         displayTitle: next.title || item.displayTitle,
                                         caption: next.caption,
                                         youtubeTags: next.tags ?? item.youtubeTags,
+                                        metadataUpdatedAtIso:
+                                          next.changelogEntry?.updatedAt ??
+                                          new Date().toISOString(),
                                         ...(next.thumbnailPath
                                           ? {
                                               selectedThumbnailPath: next.thumbnailPath,
