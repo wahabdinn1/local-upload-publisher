@@ -32,6 +32,7 @@ function CategoryIcon({ category }: { category: NotificationCategory }) {
     case "action_required":
       return <AlertTriangle className="size-4 shrink-0" aria-hidden="true" />;
     case "kit_drift":
+    case "queued_kit_drift":
       return <Sparkles className="size-4 shrink-0" aria-hidden="true" />;
     case "account_reconnect":
       return <KeyRound className="size-4 shrink-0" aria-hidden="true" />;

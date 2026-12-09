@@ -20,7 +20,17 @@ import {
 } from "lucide-react";
 import { PlatformBadge } from "@/components/platform-badge";
 import { PublishStatusBadge } from "@/components/publish-status-badge";
-import type { KitMetadataDraft } from "@/features/history/metadata-sync";
+import {
+  ThumbnailVariantPicker,
+  type ThumbnailVariantOption,
+} from "@/components/thumbnail-variant-picker";
+import { MetadataDiffBlocks } from "@/features/history/metadata-diff-blocks";
+import {
+  computeQueuedJobKitDiff,
+  isKitDriftActionable,
+  type KitMetadataDraft,
+  type QueuedKitDraft,
+} from "@/features/history/metadata-sync";
 import { RemoteMetadataButton } from "@/features/history/remote-metadata-button";
 import {
   AlertDialog,
@@ -44,6 +54,13 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress, ProgressLabel, ProgressValue } from "@/components/ui/progress";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
   formatBytes,
@@ -72,6 +89,9 @@ type QueueJob = {
   platformOptionsJson?: string;
   selectedThumbnailPath?: string | null;
   kitDraft?: KitMetadataDraft | null;
+  queuedKitDraft?: QueuedKitDraft | null;
+  kitUpdatedAtIso?: string | null;
+  metadataUpdatedAtIso?: string | null;
   video: {
     id: string;
     sourceProjectSlug: string | null;
@@ -231,6 +251,8 @@ export function QueueClient({
   const [editTitle, setEditTitle] = useState("");
   const [editCaption, setEditCaption] = useState("");
   const [editPinnedComment, setEditPinnedComment] = useState("");
+  const [editTagsText, setEditTagsText] = useState("");
+  const [editThumbnailPath, setEditThumbnailPath] = useState("");
   const [editScheduledWib, setEditScheduledWib] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
   const [publishingNowId, setPublishingNowId] = useState<string | null>(null);
@@ -275,12 +297,111 @@ export function QueueClient({
     }
   }
 
-  function openEditDialog(job: QueueJob) {
+  function readJobTags(job: QueueJob): string[] {
+    if (job.platform !== "YOUTUBE" || !job.platformOptionsJson) return [];
+    try {
+      const parsed = JSON.parse(job.platformOptionsJson) as { tags?: unknown };
+      if (Array.isArray(parsed.tags)) {
+        return parsed.tags.filter((t): t is string => typeof t === "string" && t.trim().length > 0);
+      }
+    } catch {
+      // ignore malformed options
+    }
+    return [];
+  }
+
+  function findPairedThumb(draft: QueuedKitDraft | null | undefined, titleText: string): string | null {
+    if (!draft?.thumbnailVariants?.length) return null;
+    const variants = draft.thumbnailVariants.filter((t) => Boolean(t.path && t.path.trim()));
+    if (variants.length === 0) return null;
+    const idx = draft.titleVariants.indexOf(titleText.trim());
+    if (idx < 0) return null;
+    return (variants.find((tv) => tv.titleIndex === idx) ?? variants[idx])?.path ?? null;
+  }
+
+  function openEditDialog(job: QueueJob, autoLoadKit = false) {
+    const draft = job.queuedKitDraft ?? null;
+    const currentTags = readJobTags(job);
+    const supportsTitle = job.platform === "YOUTUBE" || job.platform === "FACEBOOK";
+    const supportsPinned =
+      job.platform === "YOUTUBE" || job.platform === "FACEBOOK" || job.platform === "INSTAGRAM";
+
     setEditTarget(job);
-    setEditTitle(job.title ?? "");
-    setEditCaption(job.caption);
-    setEditPinnedComment(job.pinnedComment ?? "");
     setEditScheduledWib(utcToJakartaLocalInput(new Date(job.scheduledAtUtc)));
+
+    if (autoLoadKit && draft) {
+      const rawDiff = computeQueuedJobKitDiff(
+        {
+          title: job.title ?? job.displayTitle ?? null,
+          caption: job.caption,
+          tags: currentTags,
+          pinnedComment: job.pinnedComment,
+        },
+        draft,
+        job.platform
+      );
+      const nextTitle = supportsTitle ? rawDiff.title.after || draft.title : (job.title ?? "");
+      setEditTitle(nextTitle);
+      setEditCaption(draft.caption || job.caption);
+      setEditPinnedComment(supportsPinned ? draft.pinnedComment : (job.pinnedComment ?? ""));
+      setEditTagsText(job.platform === "YOUTUBE" ? draft.tags.join(", ") : "");
+      setEditThumbnailPath(
+        findPairedThumb(draft, nextTitle) ??
+          job.selectedThumbnailPath ??
+          draft.thumbnailVariants?.[0]?.path ??
+          ""
+      );
+    } else {
+      setEditTitle(job.title ?? "");
+      setEditCaption(job.caption);
+      setEditPinnedComment(job.pinnedComment ?? "");
+      setEditTagsText(currentTags.join(", "));
+      setEditThumbnailPath(
+        job.selectedThumbnailPath ?? draft?.thumbnailVariants?.[0]?.path ?? ""
+      );
+    }
+  }
+
+  function loadQueuedKitDraftIntoEditor() {
+    if (!editTarget?.queuedKitDraft) return;
+    const draft = editTarget.queuedKitDraft;
+    const supportsTitle = editTarget.platform === "YOUTUBE" || editTarget.platform === "FACEBOOK";
+    const supportsPinned =
+      editTarget.platform === "YOUTUBE" ||
+      editTarget.platform === "FACEBOOK" ||
+      editTarget.platform === "INSTAGRAM";
+    const currentDiff = computeQueuedJobKitDiff(
+      {
+        title: editTarget.title ?? editTarget.displayTitle ?? null,
+        caption: editTarget.caption,
+        tags: readJobTags(editTarget),
+        pinnedComment: editTarget.pinnedComment,
+      },
+      draft,
+      editTarget.platform
+    );
+    const nextTitle = supportsTitle ? currentDiff.title.after || draft.title : editTitle;
+    if (supportsTitle) setEditTitle(nextTitle);
+    if (draft.caption) setEditCaption(draft.caption);
+    if (supportsPinned) setEditPinnedComment(draft.pinnedComment);
+    if (editTarget.platform === "YOUTUBE") {
+      setEditTagsText(draft.tags.join(", "));
+    }
+    const pairedThumb = findPairedThumb(draft, nextTitle);
+    if (pairedThumb) {
+      setEditThumbnailPath(pairedThumb);
+    }
+  }
+
+  function resetQueuedEditorToSaved() {
+    if (!editTarget) return;
+    setEditTitle(editTarget.title ?? "");
+    setEditCaption(editTarget.caption);
+    setEditPinnedComment(editTarget.pinnedComment ?? "");
+    setEditTagsText(readJobTags(editTarget).join(", "));
+    setEditThumbnailPath(
+      editTarget.selectedThumbnailPath ?? editTarget.queuedKitDraft?.thumbnailVariants?.[0]?.path ?? ""
+    );
   }
 
   async function handleSaveEdit() {
@@ -303,8 +424,22 @@ export function QueueClient({
     setSavingEdit(true);
     try {
       const supportsTitle = editTarget.platform === "YOUTUBE" || editTarget.platform === "FACEBOOK";
+      const isYouTube = editTarget.platform === "YOUTUBE";
       const nextTitle = supportsTitle ? editTitle.trim() || null : editTarget.title;
       const nextPinned = editPinnedComment.trim() || null;
+      const parsedTags = isYouTube
+        ? editTagsText
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)
+        : undefined;
+      const hasThumbVariants =
+        (editTarget.queuedKitDraft?.thumbnailVariants?.filter((t) => Boolean(t.path?.trim()))
+          .length ?? 0) > 0;
+      const shouldSendThumb =
+        (isYouTube || editTarget.platform === "FACEBOOK") &&
+        hasThumbVariants &&
+        Boolean(editThumbnailPath.trim());
 
       const res = await fetch(`/api/jobs/${editTarget.id}`, {
         method: "PATCH",
@@ -313,29 +448,42 @@ export function QueueClient({
           ...(supportsTitle ? { title: nextTitle } : {}),
           caption: cleanCaption,
           pinnedComment: nextPinned,
+          ...(isYouTube ? { tags: parsedTags } : {}),
+          ...(shouldSendThumb ? { thumbnailPath: editThumbnailPath.trim() } : {}),
           ...(scheduledIso ? { scheduledAtUtc: scheduledIso } : {}),
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        job?: { platformOptionsJson?: string };
+      };
       if (!res.ok) {
         toast.error(data.error ?? "Failed to update job.");
         return;
       }
+      const nowIso = new Date().toISOString();
       setJobs((prev) =>
         prev.map((j) =>
           j.id === editTarget.id
             ? {
                 ...j,
                 title: nextTitle,
+                displayTitle: nextTitle || j.displayTitle,
                 caption: cleanCaption,
                 pinnedComment: nextPinned,
+                ...(data.job?.platformOptionsJson
+                  ? { platformOptionsJson: data.job.platformOptionsJson }
+                  : {}),
+                ...(shouldSendThumb ? { selectedThumbnailPath: editThumbnailPath.trim() } : {}),
+                metadataUpdatedAtIso: nowIso,
                 ...(scheduledIso ? { scheduledAtUtc: scheduledIso } : {}),
               }
             : j
         )
       );
-      toast.success("Job details updated.");
+      toast.success("Queued job updated.");
       setEditTarget(null);
+      window.dispatchEvent(new Event("hubz:notifications-refresh"));
       router.refresh();
     } catch {
       toast.error("Network error while updating job.");
@@ -855,6 +1003,31 @@ export function QueueClient({
               parsedOpts = {};
             }
             const isTikTokDirect = job.platform === "TIKTOK" && parsedOpts.mode === "DIRECT_POST";
+            const isLocalEditable =
+              job.status === "SCHEDULED" ||
+              job.status === "READY" ||
+              job.status === "FAILED" ||
+              job.status === "RETRY_WAIT" ||
+              job.status === "ACTION_REQUIRED";
+            const rawQueuedKitDiff =
+              isLocalEditable && job.queuedKitDraft
+                ? computeQueuedJobKitDiff(
+                    {
+                      title: job.title ?? job.displayTitle ?? null,
+                      caption: job.caption,
+                      tags: readJobTags(job),
+                      pinnedComment: job.pinnedComment,
+                    },
+                    job.queuedKitDraft,
+                    job.platform
+                  )
+                : null;
+            const queuedKitDiff = isKitDriftActionable(rawQueuedKitDiff, {
+              metadataUpdatedAtIso: job.metadataUpdatedAtIso,
+              kitUpdatedAtIso: job.kitUpdatedAtIso,
+            })
+              ? rawQueuedKitDiff
+              : null;
 
             return (
               <div key={job.id} className="row-interactive p-5 space-y-3.5">
@@ -882,6 +1055,14 @@ export function QueueClient({
                       <div className="flex flex-wrap items-center gap-2">
                         <PlatformBadge platform={job.platform} durationMs={job.video.durationMs} />
                         <PublishStatusBadge status={job.status} />
+                        {queuedKitDiff?.hasChanges && (
+                          <span
+                            title={`Updated local kit fields: ${queuedKitDiff.changedFields.join(", ")}`}
+                            className="pill-info rounded-base px-2 py-0.5 text-[11px] font-bold whitespace-nowrap"
+                          >
+                            Needs sync
+                          </span>
+                        )}
                         <span className="tabular-num font-mono text-xs font-bold text-foreground">
                           {formatJakartaDateTime(job.scheduledAtUtc)}
                         </span>
@@ -1098,20 +1279,20 @@ export function QueueClient({
                       </Button>
                     )}
 
-                    {(job.status === "SCHEDULED" ||
-                      job.status === "READY" ||
-                      job.status === "FAILED" ||
-                      job.status === "RETRY_WAIT" ||
-                      job.status === "ACTION_REQUIRED") && (
+                    {isLocalEditable && (
                       <Button
                         type="button"
                         size="xs"
-                        variant="neutral"
-                        onClick={() => openEditDialog(job)}
+                        variant={queuedKitDiff?.hasChanges ? "default" : "neutral"}
+                        onClick={() => openEditDialog(job, Boolean(queuedKitDiff?.hasChanges))}
                         className="cursor-pointer font-bold"
                       >
-                        <Pencil className="size-3.5" aria-hidden="true" />
-                        <span>Edit</span>
+                        {queuedKitDiff?.hasChanges ? (
+                          <RefreshCw className="size-3.5" aria-hidden="true" />
+                        ) : (
+                          <Pencil className="size-3.5" aria-hidden="true" />
+                        )}
+                        <span>{queuedKitDiff?.hasChanges ? "Sync kit" : "Edit"}</span>
                       </Button>
                     )}
 
@@ -1265,110 +1446,280 @@ export function QueueClient({
       </Dialog>
 
       <Dialog open={Boolean(editTarget)} onOpenChange={(o) => !o && setEditTarget(null)}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Edit queued job</DialogTitle>
-            <DialogDescription>
-              Update metadata for{" "}
-              <strong>
-                {editTarget?.video.sourceProjectSlug || editTarget?.video.originalName}
-              </strong>{" "}
-              ({editTarget?.platform}).
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3 py-2">
-            {(editTarget?.platform === "YOUTUBE" || editTarget?.platform === "FACEBOOK") && (
-              <div className="space-y-1.5">
-                <div className="flex items-baseline justify-between">
-                  <Label htmlFor="edit-job-title" className="text-xs font-bold">
-                    Title
-                  </Label>
-                  <span
-                    className={
-                      editTitle.length > (editTarget.platform === "YOUTUBE" ? 100 : 255)
-                        ? "tabular-num font-mono text-xs font-bold text-destructive"
-                        : "tabular-num font-mono text-xs text-muted-foreground"
-                    }
-                  >
-                    {editTitle.length} / {editTarget.platform === "YOUTUBE" ? 100 : 255}
-                  </span>
-                </div>
-                <Input
-                  id="edit-job-title"
-                  value={editTitle}
-                  aria-invalid={
-                    editTitle.length > (editTarget.platform === "YOUTUBE" ? 100 : 255)
-                  }
-                  onChange={(e) => setEditTitle(e.target.value)}
-                />
-              </div>
-            )}
-            <div className="space-y-1.5">
-              <div className="flex items-baseline justify-between">
-                <Label htmlFor="edit-job-caption" className="text-xs font-bold">
-                  Caption / Description
-                </Label>
-                <span
-                  className={
-                    editCaption.length > (editTarget?.platform === "YOUTUBE" ? 5000 : 2200)
-                      ? "tabular-num font-mono text-xs font-bold text-destructive"
-                      : "tabular-num font-mono text-xs text-muted-foreground"
-                  }
-                >
-                  {editCaption.length} / {editTarget?.platform === "YOUTUBE" ? 5000 : 2200}
-                </span>
-              </div>
-              <Textarea
-                id="edit-job-caption"
-                rows={4}
-                value={editCaption}
-                aria-invalid={
-                  editCaption.length > (editTarget?.platform === "YOUTUBE" ? 5000 : 2200)
-                }
-                onChange={(e) => setEditCaption(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="edit-job-pinned" className="text-xs font-bold">
-                First / Pinned comment (optional)
-              </Label>
-              <Textarea
-                id="edit-job-pinned"
-                rows={2}
-                value={editPinnedComment}
-                onChange={(e) => setEditPinnedComment(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="edit-job-schedule" className="text-xs font-bold">
-                Scheduled time (Asia/Jakarta)
-              </Label>
-              <Input
-                id="edit-job-schedule"
-                type="datetime-local"
-                value={editScheduledWib}
-                onChange={(e) => setEditScheduledWib(e.target.value)}
-              />
-            </div>
-          </div>
-          <DialogFooter className="gap-2">
-            <Button
-              type="button"
-              variant="neutral"
-              onClick={() => setEditTarget(null)}
-              className="cursor-pointer"
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              disabled={savingEdit || !editCaption.trim()}
-              onClick={handleSaveEdit}
-              className="cursor-pointer font-bold"
-            >
-              {savingEdit ? "Saving…" : "Save changes"}
-            </Button>
-          </DialogFooter>
+        <DialogContent className="w-[calc(100%-1.5rem)] sm:max-w-2xl max-h-[90vh] overflow-y-auto overflow-x-hidden p-4 sm:p-6">
+          {editTarget &&
+            (() => {
+              const draft = editTarget.queuedKitDraft ?? null;
+              const isYouTube = editTarget.platform === "YOUTUBE";
+              const supportsTitle = isYouTube || editTarget.platform === "FACEBOOK";
+              const maxTitleLen = isYouTube ? 100 : 255;
+              const maxCaptionLen = isYouTube ? 5000 : 2200;
+              const savedTags = readJobTags(editTarget);
+              const parsedEditTags = isYouTube
+                ? editTagsText
+                    .split(",")
+                    .map((t) => t.trim())
+                    .filter(Boolean)
+                : [];
+              const kitDiff = draft
+                ? computeQueuedJobKitDiff(
+                    {
+                      title: editTarget.title ?? editTarget.displayTitle ?? null,
+                      caption: editTarget.caption,
+                      tags: savedTags,
+                      pinnedComment: editTarget.pinnedComment,
+                    },
+                    draft,
+                    editTarget.platform
+                  )
+                : null;
+              const editorDiff = computeQueuedJobKitDiff(
+                {
+                  title: editTarget.title,
+                  caption: editTarget.caption,
+                  tags: savedTags,
+                  pinnedComment: editTarget.pinnedComment,
+                },
+                {
+                  title: supportsTitle ? editTitle : null,
+                  caption: editCaption,
+                  tags: parsedEditTags,
+                  pinnedComment: editPinnedComment,
+                },
+                editTarget.platform
+              );
+              const thumbVariants: ThumbnailVariantOption[] = (
+                draft?.thumbnailVariants ?? []
+              ).filter((t): t is ThumbnailVariantOption => Boolean(t.path && t.path.trim()));
+
+              return (
+                <>
+                  <DialogHeader>
+                    <DialogTitle>Edit queued job</DialogTitle>
+                    <DialogDescription>
+                      Update metadata for{" "}
+                      <strong>
+                        {editTarget.video.sourceProjectSlug || editTarget.video.originalName}
+                      </strong>{" "}
+                      ({editTarget.platform}) before upload starts.
+                    </DialogDescription>
+                  </DialogHeader>
+                  <div className="min-w-0 space-y-3.5 py-2">
+                    {draft && (
+                      <div className="rounded-base border-2 border-border bg-background px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5 min-w-0">
+                          <div className="font-bold text-foreground">
+                            {kitDiff?.hasChanges
+                              ? `Updated local kit ready (${kitDiff.changedFields.join(", ")})`
+                              : "Queued job matches your local kit"}
+                          </div>
+                          <p className="text-[11px] text-muted-foreground">
+                            Load the latest kit.json or metadata.md draft, or customize before upload.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant={kitDiff?.hasChanges ? "default" : "neutral"}
+                            onClick={loadQueuedKitDraftIntoEditor}
+                            className="cursor-pointer font-bold"
+                          >
+                            <RefreshCw className="size-3" aria-hidden="true" />
+                            <span>Load kit draft</span>
+                          </Button>
+                          {editorDiff.hasChanges && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="neutral"
+                              onClick={resetQueuedEditorToSaved}
+                              className="cursor-pointer font-bold"
+                            >
+                              <RotateCcw className="size-3" aria-hidden="true" />
+                              <span>Reset</span>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {supportsTitle && draft && draft.titleVariants.length > 0 && (
+                      <div className="min-w-0 space-y-1.5">
+                        <Label htmlFor="edit-job-variant" className="text-xs font-bold">
+                          Title variant (from local kit)
+                        </Label>
+                        <Select
+                          value={
+                            draft.titleVariants.find((v) => v === editTitle.trim()) ?? ""
+                          }
+                          onValueChange={(val) => {
+                            if (!val) return;
+                            setEditTitle(val);
+                            const paired = findPairedThumb(draft, val);
+                            if (paired) setEditThumbnailPath(paired);
+                          }}
+                        >
+                          <SelectTrigger
+                            id="edit-job-variant"
+                            className="w-full min-w-0 bg-secondary-background text-foreground text-xs"
+                          >
+                            <SelectValue placeholder="Choose title variant" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {draft.titleVariants.map((variant, i) => (
+                              <SelectItem key={i} value={variant}>
+                                Variant {i + 1}: {variant}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
+
+                    {supportsTitle && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-baseline justify-between">
+                          <Label htmlFor="edit-job-title" className="text-xs font-bold">
+                            Title
+                          </Label>
+                          <span
+                            className={
+                              editTitle.length > maxTitleLen
+                                ? "tabular-num font-mono text-xs font-bold text-destructive"
+                                : "tabular-num font-mono text-xs text-muted-foreground"
+                            }
+                          >
+                            {editTitle.length} / {maxTitleLen}
+                          </span>
+                        </div>
+                        <Input
+                          id="edit-job-title"
+                          value={editTitle}
+                          aria-invalid={editTitle.length > maxTitleLen}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                        />
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-baseline justify-between">
+                        <Label htmlFor="edit-job-caption" className="text-xs font-bold">
+                          Caption / Description
+                        </Label>
+                        <span
+                          className={
+                            editCaption.length > maxCaptionLen
+                              ? "tabular-num font-mono text-xs font-bold text-destructive"
+                              : "tabular-num font-mono text-xs text-muted-foreground"
+                          }
+                        >
+                          {editCaption.length} / {maxCaptionLen}
+                        </span>
+                      </div>
+                      <Textarea
+                        id="edit-job-caption"
+                        rows={4}
+                        value={editCaption}
+                        aria-invalid={editCaption.length > maxCaptionLen}
+                        onChange={(e) => setEditCaption(e.target.value)}
+                      />
+                    </div>
+
+                    {isYouTube && (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="edit-job-tags" className="text-xs font-bold">
+                          YouTube Studio tags (comma-separated)
+                        </Label>
+                        <Input
+                          id="edit-job-tags"
+                          value={editTagsText}
+                          onChange={(e) => setEditTagsText(e.target.value)}
+                        />
+                      </div>
+                    )}
+
+                    {supportsTitle && thumbVariants.length > 0 && (
+                      <div className="space-y-1.5">
+                        <Label className="text-xs font-bold">
+                          Thumbnail variant (local kit)
+                        </Label>
+                        <ThumbnailVariantPicker
+                          variants={thumbVariants}
+                          selectedPath={editThumbnailPath}
+                          active={true}
+                          onSelect={setEditThumbnailPath}
+                        />
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <Label htmlFor="edit-job-pinned" className="text-xs font-bold">
+                        First / Pinned comment (optional)
+                      </Label>
+                      <Textarea
+                        id="edit-job-pinned"
+                        rows={2}
+                        value={editPinnedComment}
+                        onChange={(e) => setEditPinnedComment(e.target.value)}
+                      />
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label htmlFor="edit-job-schedule" className="text-xs font-bold">
+                        Scheduled time (Asia/Jakarta)
+                      </Label>
+                      <Input
+                        id="edit-job-schedule"
+                        type="datetime-local"
+                        value={editScheduledWib}
+                        onChange={(e) => setEditScheduledWib(e.target.value)}
+                      />
+                    </div>
+
+                    {(editorDiff.title.changed ||
+                      editorDiff.caption.changed ||
+                      editorDiff.tags.changed) && (
+                      <div className="space-y-2.5 rounded-base border-2 border-border bg-background p-3 text-xs">
+                        <div className="flex items-center justify-between gap-2 border-b border-border pb-1.5">
+                          <span className="font-heading text-xs font-bold text-foreground">
+                            Changes preview
+                          </span>
+                          <span className="text-[11px] font-medium text-muted-foreground">
+                            {editorDiff.changedFields.join(", ")}
+                          </span>
+                        </div>
+                        <MetadataDiffBlocks
+                          beforeLabel="Current queued"
+                          afterLabel="Updated"
+                          title={editorDiff.title.changed ? editorDiff.title : null}
+                          caption={editorDiff.caption.changed ? editorDiff.caption : null}
+                          tags={editorDiff.tags.changed ? editorDiff.tags : null}
+                        />
+                      </div>
+                    )}
+                  </div>
+                  <DialogFooter className="gap-2">
+                    <Button
+                      type="button"
+                      variant="neutral"
+                      onClick={() => setEditTarget(null)}
+                      className="cursor-pointer"
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="button"
+                      disabled={savingEdit || !editCaption.trim()}
+                      onClick={handleSaveEdit}
+                      className="cursor-pointer font-bold"
+                    >
+                      {savingEdit ? "Saving…" : "Save changes"}
+                    </Button>
+                  </DialogFooter>
+                </>
+              );
+            })()}
         </DialogContent>
       </Dialog>
 

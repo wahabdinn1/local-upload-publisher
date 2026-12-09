@@ -5,7 +5,9 @@ import { isTimestampRecent } from "@/lib/time";
 import { resolveVideoDisplayTitle } from "@/lib/video-title";
 import {
   computeMetadataDiff,
+  computeQueuedJobKitDiff,
   extractKitDraftForPlatform,
+  extractQueuedKitDraftForPlatform,
   isKitDriftActionable,
   readMetadataUpdatedAt,
 } from "@/features/history/metadata-sync";
@@ -18,6 +20,7 @@ export type NotificationCategory =
   | "failed_jobs"
   | "action_required"
   | "kit_drift"
+  | "queued_kit_drift"
   | "account_reconnect"
   | "worker_standby";
 
@@ -47,6 +50,7 @@ export type NotificationSignals = {
   failedJobsCount: number;
   actionRequiredCount: number;
   kitDriftCount: number;
+  queuedKitDriftCount?: number;
   reconnectAccounts: Array<{ platform: string; displayName: string }>;
   workerOnline: boolean;
   activeQueuedCount: number;
@@ -163,6 +167,23 @@ export function buildActionableNotifications(
     });
   }
 
+  const queuedDrift = signals.queuedKitDriftCount ?? 0;
+  if (queuedDrift > 0) {
+    items.push({
+      id: "queued_kit_drift",
+      category: "queued_kit_drift",
+      severity: "info",
+      title:
+        queuedDrift === 1
+          ? "1 scheduled job has updated kit metadata"
+          : `${queuedDrift} scheduled jobs have updated kit metadata`,
+      description: "Open Queue to load the updated local kit draft before upload starts.",
+      count: queuedDrift,
+      href: "/queue?filter=SCHEDULED",
+      hrefLabel: "Review in queue",
+    });
+  }
+
   const totalCount = items.reduce((sum, item) => sum + item.count, 0);
   return { totalCount, items, workerOnline: signals.workerOnline, generatedAt: nowIso };
 }
@@ -191,6 +212,7 @@ export async function loadActionableNotifications(): Promise<ActionableNotificat
     heartbeat,
     accounts,
     liveEditableJobs,
+    queuedLocalJobs,
   ] = await Promise.all([
     prisma.video
       .findMany({
@@ -231,6 +253,31 @@ export async function loadActionableNotifications(): Promise<ActionableNotificat
           title: true,
           caption: true,
           platformOptionsJson: true,
+          video: {
+            select: {
+              importedKitJson: true,
+              sourceProjectSlug: true,
+              originalName: true,
+              updatedAt: true,
+            },
+          },
+        },
+      })
+      .catch(() => []),
+    prisma.publishJob
+      .findMany({
+        where: {
+          status: { in: ["SCHEDULED", "READY", "RETRY_WAIT"] },
+        },
+        orderBy: { scheduledAtUtc: "asc" },
+        take: 150,
+        select: {
+          platform: true,
+          title: true,
+          caption: true,
+          pinnedComment: true,
+          platformOptionsJson: true,
+          updatedAt: true,
           video: {
             select: {
               importedKitJson: true,
@@ -299,12 +346,49 @@ export async function loadActionableNotifications(): Promise<ActionableNotificat
     }
   }
 
+  let queuedKitDriftCount = 0;
+  for (const job of queuedLocalJobs) {
+    if (!job.video.importedKitJson) continue;
+    const displayTitle = resolveVideoDisplayTitle({
+      jobTitle: job.title,
+      metadataJson: job.video.importedKitJson,
+      sourceProjectSlug: job.video.sourceProjectSlug,
+      originalName: job.video.originalName,
+    });
+    const draft = extractQueuedKitDraftForPlatform(
+      job.video.importedKitJson,
+      job.platform,
+      displayTitle
+    );
+    if (!draft) continue;
+    const diff = computeQueuedJobKitDiff(
+      {
+        title: job.title ?? displayTitle,
+        caption: job.caption,
+        tags: job.platform === "YOUTUBE" ? readYouTubeTags(job.platformOptionsJson) : [],
+        pinnedComment: job.pinnedComment,
+      },
+      draft,
+      job.platform
+    );
+    if (
+      isKitDriftActionable(diff, {
+        metadataUpdatedAtIso:
+          readMetadataUpdatedAt(job.platformOptionsJson) ?? job.updatedAt.toISOString(),
+        kitUpdatedAtIso: job.video.updatedAt.toISOString(),
+      })
+    ) {
+      queuedKitDriftCount += 1;
+    }
+  }
+
   return buildActionableNotifications(
     {
       unimportedSlugs,
       failedJobsCount,
       actionRequiredCount,
       kitDriftCount,
+      queuedKitDriftCount,
       reconnectAccounts,
       workerOnline: isTimestampRecent(heartbeat?.lastSeenAt),
       activeQueuedCount,

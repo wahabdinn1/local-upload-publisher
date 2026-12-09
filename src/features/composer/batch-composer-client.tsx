@@ -12,7 +12,9 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   GripVertical,
+  RotateCcw,
   Search,
   Send,
 } from "lucide-react";
@@ -24,11 +26,11 @@ import {
 import {
   applyVariantToInstagramCaption,
   canAnyVideoUsePlatform,
-  countEligibleJobs,
   isShortFormOnlyPlatform,
   partitionVideosByEligibility,
   prunePlatformsForSelection,
   resolvePlatformDraftCopy,
+  syncPlatformsForSelection,
 } from "./eligibility";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -290,6 +292,22 @@ export function BatchComposerClient({
     const pruned = prunePlatformsForSelection(base, initialVideos);
     return pruned.length > 0 ? pruned : ["YOUTUBE", "FACEBOOK"];
   });
+  const [autoPrunedPlatforms, setAutoPrunedPlatforms] = useState<Platform[]>(() => {
+    if (initialPlatform) return [];
+    const connected = ALL_PLATFORMS.filter((p) => accounts.some((a) => a.platform === p));
+    const base: Platform[] =
+      connected.length > 0 ? connected : ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"];
+    const initialVideos =
+      initialSelectedIds.length > 0
+        ? videos.filter((v) => initialSelectedIds.includes(v.id))
+        : videos.slice(0, 20);
+    const pruned = prunePlatformsForSelection(base, initialVideos);
+    return base.filter((p) => !pruned.includes(p));
+  });
+  const [excludedPlatformsByVideo, setExcludedPlatformsByVideo] = useState<
+    Record<string, Platform[]>
+  >({});
+  const [customScheduleByVideo, setCustomScheduleByVideo] = useState<Record<string, string>>({});
   const [selectedAccountByPlatform, setSelectedAccountByPlatform] = useState<
     Record<string, string>
   >(() => {
@@ -356,6 +374,12 @@ export function BatchComposerClient({
     [selectedVideos]
   );
 
+  const hasShortFormSelected = useMemo(
+    () => selectedVideos.some((v) => !isLongFormDuration(v.durationMs)),
+    [selectedVideos]
+  );
+  const isMixedBatch = hasLongFormSelected && hasShortFormSelected;
+
   const selectablePlatforms = useMemo(
     () =>
       ALL_PLATFORMS.filter(
@@ -394,7 +418,19 @@ export function BatchComposerClient({
     setSelectedVideoIds(nextIds);
     const nextSet = new Set(nextIds);
     const nextVideos = orderedVideos.filter((v) => nextSet.has(v.id));
-    setSelectedPlatforms((prev) => prunePlatformsForSelection(prev, nextVideos));
+    const synced = syncPlatformsForSelection({
+      selectedPlatforms,
+      autoPrunedPlatforms,
+      selectedVideos: nextVideos,
+    });
+    setSelectedPlatforms(synced.selectedPlatforms);
+    setAutoPrunedPlatforms(synced.autoPrunedPlatforms);
+    if (synced.restoredPlatforms.length > 0) {
+      const names = synced.restoredPlatforms
+        .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
+        .join(", ");
+      toast.info(`Re-enabled ${names} for short-form videos in this batch.`);
+    }
   }
 
   function selectAllReady() {
@@ -409,6 +445,7 @@ export function BatchComposerClient({
 
   function selectOnlyPlatform(p: Platform) {
     setSelectedPlatforms([p]);
+    setAutoPrunedPlatforms([]);
   }
 
   function moveVideo(id: string, direction: -1 | 1) {
@@ -447,9 +484,36 @@ export function BatchComposerClient({
   }
 
   function togglePlatform(p: Platform) {
+    setAutoPrunedPlatforms((prev) => prev.filter((x) => x !== p));
     setSelectedPlatforms((prev) =>
       prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]
     );
+  }
+
+  function toggleVideoPlatform(videoId: string, platform: Platform) {
+    setExcludedPlatformsByVideo((prev) => {
+      const current = prev[videoId] ?? [];
+      const next = current.includes(platform)
+        ? current.filter((p) => p !== platform)
+        : [...current, platform];
+      if (next.length === 0) {
+        const rest = { ...prev };
+        delete rest[videoId];
+        return rest;
+      }
+      return { ...prev, [videoId]: next };
+    });
+  }
+
+  function setVideoCustomSchedule(videoId: string, wibValue: string | null) {
+    setCustomScheduleByVideo((prev) => {
+      if (!wibValue) {
+        const rest = { ...prev };
+        delete rest[videoId];
+        return rest;
+      }
+      return { ...prev, [videoId]: wibValue };
+    });
   }
 
   function updateDraft(videoId: string, patch: Partial<VideoDraft>) {
@@ -476,23 +540,53 @@ export function BatchComposerClient({
       intervalMinutes,
       cadenceDays: scheduleMode === "scheduled" ? cadenceDays : null,
     });
-    return activeEntries.map((entry, idx) => ({
-      video: entry.video,
-      pendingPlatforms: entry.pendingPlatforms,
-      skippedPlatforms: entry.skippedPlatforms,
-      deniedPlatforms: entry.deniedPlatforms,
-      scheduledAtUtc: slotDates[idx] ?? baseUtc,
-    }));
-  }, [activeEntries, scheduleMode, nowAnchorUtc, startWib, intervalMinutes, cadenceDays, fallbackUtc]);
+    return activeEntries.map((entry, idx) => {
+      const excluded = new Set(excludedPlatformsByVideo[entry.video.id] ?? []);
+      const effectivePlatforms = entry.pendingPlatforms.filter((p) => !excluded.has(p));
+      const customWib = customScheduleByVideo[entry.video.id];
+      let slotDate = slotDates[idx] ?? baseUtc;
+      let hasCustomSchedule = false;
+      if (customWib) {
+        try {
+          slotDate = jakartaLocalInputToUtc(customWib);
+          hasCustomSchedule = true;
+        } catch {
+          // keep cadence slot if custom input is incomplete
+        }
+      }
+      return {
+        video: entry.video,
+        eligiblePlatforms: entry.pendingPlatforms,
+        pendingPlatforms: effectivePlatforms,
+        excludedPlatforms: entry.pendingPlatforms.filter((p) => excluded.has(p)),
+        skippedPlatforms: entry.skippedPlatforms,
+        deniedPlatforms: entry.deniedPlatforms,
+        scheduledAtUtc: slotDate,
+        hasCustomSchedule,
+        customWib: customWib ?? null,
+      };
+    });
+  }, [
+    activeEntries,
+    excludedPlatformsByVideo,
+    customScheduleByVideo,
+    scheduleMode,
+    nowAnchorUtc,
+    startWib,
+    intervalMinutes,
+    cadenceDays,
+    fallbackUtc,
+  ]);
 
   const slotCollisions = useMemo<SlotCollision[]>(() => {
-    if (scheduleMode !== "scheduled") return [];
     return detectSlotCollisions(
-      computedSchedule.map((item) => ({
-        videoId: item.video.id,
-        platforms: item.pendingPlatforms,
-        scheduledAtUtc: item.scheduledAtUtc,
-      })),
+      computedSchedule
+        .filter((item) => scheduleMode === "scheduled" || item.hasCustomSchedule)
+        .map((item) => ({
+          videoId: item.video.id,
+          platforms: item.pendingPlatforms,
+          scheduledAtUtc: item.scheduledAtUtc,
+        })),
       occupiedSlots
     );
   }, [scheduleMode, computedSchedule, occupiedSlots]);
@@ -535,7 +629,10 @@ export function BatchComposerClient({
     toast.success(`Shifted schedule to ${nextStart.replace("T", " ")} WIB.`);
   }
 
-  const totalJobCount = useMemo(() => countEligibleJobs(activeEntries), [activeEntries]);
+  const totalJobCount = useMemo(
+    () => computedSchedule.reduce((sum, item) => sum + item.pendingPlatforms.length, 0),
+    [computedSchedule]
+  );
 
   const hasConnectedTikTokAccount = useMemo(
     () => accounts.some((a) => a.platform === "TIKTOK"),
@@ -590,10 +687,11 @@ export function BatchComposerClient({
     const submitBaseUtc = scheduleMode === "now" ? new Date() : null;
     const jobsPayload = [];
     for (let idx = 0; idx < computedSchedule.length; idx++) {
-      const { video, pendingPlatforms, scheduledAtUtc } = computedSchedule[idx];
-      const effectiveScheduledUtc = submitBaseUtc
-        ? new Date(submitBaseUtc.getTime() + idx * intervalMinutes * 60 * 1000)
-        : scheduledAtUtc;
+      const { video, pendingPlatforms, scheduledAtUtc, hasCustomSchedule } = computedSchedule[idx];
+      const effectiveScheduledUtc =
+        !hasCustomSchedule && submitBaseUtc
+          ? new Date(submitBaseUtc.getTime() + idx * intervalMinutes * 60 * 1000)
+          : scheduledAtUtc;
       const d = drafts[video.id];
       for (const platform of pendingPlatforms) {
         const chosenId = selectedAccountByPlatform[platform];
@@ -1098,7 +1196,10 @@ export function BatchComposerClient({
                 <div className="flex items-center justify-end gap-1">
                   <button
                     type="button"
-                    onClick={() => setSelectedPlatforms([...selectablePlatforms])}
+                    onClick={() => {
+                      setSelectedPlatforms([...selectablePlatforms]);
+                      setAutoPrunedPlatforms([]);
+                    }}
                     disabled={selectablePlatforms.every((p) => selectedPlatforms.includes(p))}
                     className="inline-flex min-h-8 items-center cursor-pointer rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-40"
                   >
@@ -1106,13 +1207,21 @@ export function BatchComposerClient({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setSelectedPlatforms([])}
+                    onClick={() => {
+                      setSelectedPlatforms([]);
+                      setAutoPrunedPlatforms([]);
+                    }}
                     disabled={selectedPlatforms.length === 0}
                     className="inline-flex min-h-8 items-center cursor-pointer rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground disabled:opacity-40"
                   >
                     Clear
                   </button>
                 </div>
+                {isMixedBatch && (
+                  <p className="rounded-base border border-border bg-background px-2.5 py-1.5 text-[11px] font-medium text-muted-foreground">
+                    Mixed batch: short videos use all checked channels; long videos (&gt;3m) automatically skip IG &amp; TT. You can also toggle channels or time per card.
+                  </p>
+                )}
                 <div className="space-y-1.5">
               {ALL_PLATFORMS.map((p) => {
                 const checked = selectedPlatforms.includes(p);
@@ -1393,15 +1502,16 @@ export function BatchComposerClient({
 
               {computedSchedule.length > 0 && (
               <ol className="space-y-2 border-t-2 border-border pt-3">
-                {computedSchedule.map(({ video, scheduledAtUtc }, idx) => (
+                {computedSchedule.map(({ video, scheduledAtUtc, hasCustomSchedule }, idx) => (
                   <li key={video.id} className="flex items-baseline justify-between gap-2 text-xs">
                     <span className="truncate font-bold text-foreground">
                       {idx + 1}. {video.sourceProjectSlug ?? video.originalName}
                     </span>
                     <span className="tabular-num font-mono shrink-0 font-bold text-foreground">
-                      {scheduleMode === "now" && idx === 0
+                      {!hasCustomSchedule && scheduleMode === "now" && idx === 0
                         ? "Now"
                         : utcToJakartaLocalInput(scheduledAtUtc).replace("T", " ")}
+                      {hasCustomSchedule ? " *" : ""}
                     </span>
                   </li>
                 ))}
@@ -1438,7 +1548,21 @@ export function BatchComposerClient({
               </div>
             </div>
           ) : (
-            computedSchedule.map(({ video, pendingPlatforms, skippedPlatforms, deniedPlatforms, scheduledAtUtc }, idx) => {
+            computedSchedule.map(
+              (
+                {
+                  video,
+                  eligiblePlatforms,
+                  pendingPlatforms,
+                  excludedPlatforms,
+                  skippedPlatforms,
+                  deniedPlatforms,
+                  scheduledAtUtc,
+                  hasCustomSchedule,
+                  customWib,
+                },
+                idx
+              ) => {
               const d = drafts[video.id];
               const isLongForm = isLongFormDuration(video.durationMs);
               const isLandscape =
@@ -1506,35 +1630,58 @@ export function BatchComposerClient({
                         <h2 className="text-base font-bold text-foreground truncate">
                           Slot {idx + 1}: {video.sourceProjectSlug ?? video.originalName}
                         </h2>
-                        <div className="tabular-num flex flex-wrap items-center gap-3 text-xs font-medium text-muted-foreground">
-                          <span>
-                            {scheduleMode === "now" && idx === 0
-                              ? "Publish now (immediate)"
-                              : `${utcToJakartaLocalInput(scheduledAtUtc).replace("T", " ")} WIB`}
-                          </span>
+                        <div className="tabular-num flex flex-wrap items-center gap-2.5 text-xs font-medium text-muted-foreground">
+                          {customWib !== null ? (
+                            <span className="inline-flex flex-wrap items-center gap-1.5">
+                              <Input
+                                type="datetime-local"
+                                aria-label={`Custom WIB schedule for ${video.sourceProjectSlug ?? video.originalName}`}
+                                value={customWib}
+                                onChange={(e) => setVideoCustomSchedule(video.id, e.target.value)}
+                                className="h-7 w-auto px-2 text-xs font-mono"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setVideoCustomSchedule(video.id, null)}
+                                title="Reset to batch cadence time"
+                                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground"
+                              >
+                                <RotateCcw className="size-3" aria-hidden="true" />
+                                <span>Reset</span>
+                              </button>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5">
+                              <span>
+                                {scheduleMode === "now" && idx === 0
+                                  ? "Publish now (immediate)"
+                                  : `${utcToJakartaLocalInput(scheduledAtUtc).replace("T", " ")} WIB`}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVideoCustomSchedule(
+                                    video.id,
+                                    utcToJakartaLocalInput(scheduledAtUtc)
+                                  )
+                                }
+                                title="Set a separate WIB publish time for this video"
+                                className="inline-flex h-6 cursor-pointer items-center gap-1 rounded-base border border-border bg-secondary-background px-1.5 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground"
+                              >
+                                <Clock className="size-3" aria-hidden="true" />
+                                <span>Custom time</span>
+                              </button>
+                            </span>
+                          )}
                           <span>Duration {formatDurationMs(video.durationMs)}</span>
                           {isLongForm && (
                             <span className="pill-neutral rounded-base px-2 py-0.5 text-[11px] font-bold">
                               Long-form
                             </span>
                           )}
-                          {deniedPlatforms.length > 0 && (
-                            <span
-                              title="Instagram and TikTok are disabled for long-form videos over 3 minutes"
-                              className="pill-warning rounded-base px-2 py-0.5 text-[11px] font-bold"
-                            >
-                              Auto-skipping (long-form):{" "}
-                              {deniedPlatforms
-                                .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
-                                .join(", ")}
-                            </span>
-                          )}
-                          {skippedPlatforms.length > 0 && (
+                          {hasCustomSchedule && (
                             <span className="pill-info rounded-base px-2 py-0.5 text-[11px] font-bold">
-                              Auto-skipping published:{" "}
-                              {skippedPlatforms
-                                .map((p) => PLATFORM_SHORT_LABEL[p] ?? p)
-                                .join(", ")}
+                              Custom slot
                             </span>
                           )}
                           {(collisionsByVideoId.get(video.id)?.length ?? 0) > 0 && (
@@ -1560,10 +1707,76 @@ export function BatchComposerClient({
                             </span>
                           )}
                         </div>
+
+                        {/* Per-Video Channel Toggle Strip */}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+                          <span className="font-bold text-muted-foreground">Channels:</span>
+                          {ALL_PLATFORMS.filter(
+                            (p) =>
+                              eligiblePlatforms.includes(p) ||
+                              deniedPlatforms.includes(p) ||
+                              skippedPlatforms.includes(p)
+                          ).map((p) => {
+                            const short = PLATFORM_SHORT_LABEL[p] ?? p;
+                            if (deniedPlatforms.includes(p)) {
+                              return (
+                                <span
+                                  key={p}
+                                  title={`${p} is disabled for long-form videos (> 3m)`}
+                                  className="pill-neutral rounded-base px-2 py-0.5 font-bold opacity-60 line-through"
+                                >
+                                  {short} (&gt;3m)
+                                </span>
+                              );
+                            }
+                            if (skippedPlatforms.includes(p)) {
+                              return (
+                                <span
+                                  key={p}
+                                  title={`Already queued or published on ${p}`}
+                                  className="pill-info rounded-base px-2 py-0.5 font-bold opacity-80"
+                                >
+                                  {short} (done)
+                                </span>
+                              );
+                            }
+                            const isActive = pendingPlatforms.includes(p);
+                            return (
+                              <button
+                                key={p}
+                                type="button"
+                                aria-pressed={isActive}
+                                onClick={() => toggleVideoPlatform(video.id, p)}
+                                title={
+                                  isActive
+                                    ? `Click to skip ${p} for this video only`
+                                    : `Click to include ${p} for this video`
+                                }
+                                className={
+                                  isActive
+                                    ? "inline-flex cursor-pointer items-center gap-1 rounded-base border-2 border-border bg-main px-2 py-0.5 font-bold text-main-foreground"
+                                    : "inline-flex cursor-pointer items-center gap-1 rounded-base border border-border bg-secondary-background px-2 py-0.5 font-bold text-muted-foreground line-through hover:text-foreground"
+                                }
+                              >
+                                {isActive && <Check className="size-3" aria-hidden="true" />}
+                                <span>{short}</span>
+                              </button>
+                            );
+                          })}
+                          {pendingPlatforms.length === 0 && excludedPlatforms.length > 0 && (
+                            <span className="pill-warning rounded-base px-2 py-0.5 font-bold">
+                              Skipped on all channels
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
 
-                  {blockingErrors.length === 0 ? (
+                  {pendingPlatforms.length === 0 ? (
+                    <span className="pill-neutral inline-flex items-center gap-1.5 rounded-base px-2.5 py-0.5 text-xs font-bold">
+                      Skipped (0 jobs)
+                    </span>
+                  ) : blockingErrors.length === 0 ? (
                     <span className="pill-success inline-flex items-center gap-1.5 rounded-base px-2.5 py-0.5 text-xs font-bold">
                       <Check className="size-3.5" aria-hidden="true" />
                       Ready to queue

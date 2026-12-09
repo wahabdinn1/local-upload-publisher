@@ -24,6 +24,7 @@ test("buildActionableNotifications prioritizes errors, warnings, and actionable 
     failedJobsCount: 2,
     actionRequiredCount: 1,
     kitDriftCount: 3,
+    queuedKitDriftCount: 2,
     reconnectAccounts: [{ platform: "YOUTUBE", displayName: "Hubz Story" }],
     workerOnline: false,
     activeQueuedCount: 4,
@@ -38,10 +39,14 @@ test("buildActionableNotifications prioritizes errors, warnings, and actionable 
       "worker_standby",
       "unimported_projects",
       "kit_drift",
+      "queued_kit_drift",
     ]
   );
-  // 1 account + 2 failed + 1 action_required + 1 worker_standby + 4 unimported + 3 kit_drift = 12
-  assert.equal(result.totalCount, 12);
+  // 1 account + 2 failed + 1 action_required + 1 worker_standby + 4 unimported + 3 kit_drift + 2 queued_kit_drift = 14
+  assert.equal(result.totalCount, 14);
+
+  const queuedDrift = result.items.find((i) => i.category === "queued_kit_drift")!;
+  assert.equal(queuedDrift.href, "/queue?filter=SCHEDULED");
 
   const unimported = result.items.find((i) => i.category === "unimported_projects")!;
   assert.equal(unimported.actionType, "import_projects");

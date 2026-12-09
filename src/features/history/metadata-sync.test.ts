@@ -3,7 +3,9 @@ import test from "node:test";
 import {
   appendMetadataChangelog,
   computeMetadataDiff,
+  computeQueuedJobKitDiff,
   extractKitDraftForPlatform,
+  extractQueuedKitDraftForPlatform,
   isKitDriftActionable,
   readMetadataChangelog,
   resolveKitExperimentLabels,
@@ -205,4 +207,46 @@ test("resolveKitExperimentLabels matches titleVariants and thumbnailVariants lab
     }),
     { titleVariantLabel: null, thumbnailVariantLabel: "Bet A" }
   );
+});
+
+test("extractQueuedKitDraftForPlatform and computeQueuedJobKitDiff support all 4 platforms including pinnedComment", () => {
+  const kitJson = JSON.stringify({
+    projectTitle: "Test Project",
+    titleVariants: ["Title A", "Title B"],
+    youtubeCaption: "YT caption",
+    facebookCaption: "FB caption",
+    instagramCaption: "IG caption updated",
+    tiktokCaption: "TT caption updated",
+    youtubeTags: ["tag1", "tag2"],
+    pinnedComment: "New pinned comment",
+  });
+
+  const igDraft = extractQueuedKitDraftForPlatform(kitJson, "INSTAGRAM")!;
+  assert.equal(igDraft.caption, "IG caption updated");
+  assert.equal(igDraft.pinnedComment, "New pinned comment");
+
+  const igDiff = computeQueuedJobKitDiff(
+    {
+      title: null,
+      caption: "IG caption old",
+      pinnedComment: "Old comment",
+    },
+    igDraft,
+    "INSTAGRAM"
+  );
+  assert.equal(igDiff.hasChanges, true);
+  assert.deepEqual(igDiff.changedFields, ["caption", "pinnedComment"]);
+
+  const ttDraft = extractQueuedKitDraftForPlatform(kitJson, "TIKTOK")!;
+  assert.equal(ttDraft.caption, "TT caption updated");
+  const ttDiff = computeQueuedJobKitDiff(
+    {
+      title: null,
+      caption: "TT caption updated",
+      pinnedComment: "Ignored on TikTok",
+    },
+    ttDraft,
+    "TIKTOK"
+  );
+  assert.equal(ttDiff.hasChanges, false);
 });

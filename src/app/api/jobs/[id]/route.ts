@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { resolveAllowedThumbnailRelPath } from "@/features/hubz-importer/parser";
 import { requireApiAuth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { safeJsonParse } from "@/lib/utils";
+import { sanitizeYouTubeTags } from "@/lib/youtube-tags";
 import type { Platform } from "@/server/platforms/types";
 import { resolveQueuedJobStatus, validateForPlatform } from "@/server/publishing/validation";
 
@@ -28,6 +30,8 @@ const patchJobSchema = z.object({
   caption: z.string().min(1).optional(),
   title: z.string().nullable().optional(),
   pinnedComment: z.string().nullable().optional(),
+  tags: z.array(z.string()).optional(),
+  thumbnailPath: z.string().nullable().optional(),
 });
 
 export async function PATCH(
@@ -50,7 +54,16 @@ export async function PATCH(
   const existing = await prisma.publishJob.findUnique({
     where: { id },
     include: {
-      video: { select: { durationMs: true, width: true, height: true } },
+      video: {
+        select: {
+          durationMs: true,
+          width: true,
+          height: true,
+          thumbnail16x9Path: true,
+          thumbnail9x16Path: true,
+          importedKitJson: true,
+        },
+      },
     },
   });
   if (!existing) {
@@ -70,12 +83,36 @@ export async function PATCH(
   const isEditingCopy =
     parsed.data.title !== undefined ||
     parsed.data.caption !== undefined ||
-    parsed.data.pinnedComment !== undefined;
+    parsed.data.pinnedComment !== undefined ||
+    parsed.data.tags !== undefined ||
+    parsed.data.thumbnailPath !== undefined;
+
+  const platformOptions =
+    safeJsonParse<Record<string, unknown>>(existing.platformOptionsJson) ?? {};
+  let nextPlatformOptionsJson: string | undefined;
+
+  if (parsed.data.thumbnailPath !== undefined) {
+    if (parsed.data.thumbnailPath === null || parsed.data.thumbnailPath.trim() === "") {
+      delete platformOptions.thumbnailPath;
+    } else {
+      const validated = resolveAllowedThumbnailRelPath(existing.video, parsed.data.thumbnailPath);
+      if (!validated) {
+        return NextResponse.json(
+          { error: "Selected thumbnail does not belong to this video." },
+          { status: 400 }
+        );
+      }
+      platformOptions.thumbnailPath = validated;
+    }
+  }
+
+  if (parsed.data.tags !== undefined && existing.platform === "YOUTUBE") {
+    platformOptions.tags = sanitizeYouTubeTags(parsed.data.tags);
+  }
+
   if (isEditingCopy) {
     const nextTitle = parsed.data.title !== undefined ? parsed.data.title : existing.title;
     const nextCaption = parsed.data.caption !== undefined ? parsed.data.caption : existing.caption;
-    const platformOptions =
-      safeJsonParse<Record<string, unknown>>(existing.platformOptionsJson) ?? {};
     const errors = validateForPlatform({
       platform: existing.platform as Platform,
       durationMs: existing.video.durationMs,
@@ -93,6 +130,8 @@ export async function PATCH(
         { status: 422 }
       );
     }
+    platformOptions.metadataUpdatedAt = new Date().toISOString();
+    nextPlatformOptionsJson = JSON.stringify(platformOptions);
   }
 
   const nextStatus =
@@ -116,6 +155,9 @@ export async function PATCH(
       ...(parsed.data.title !== undefined ? { title: parsed.data.title } : {}),
       ...(parsed.data.pinnedComment !== undefined
         ? { pinnedComment: parsed.data.pinnedComment }
+        : {}),
+      ...(nextPlatformOptionsJson !== undefined
+        ? { platformOptionsJson: nextPlatformOptionsJson }
         : {}),
       ...(nextStatus === "SCHEDULED" || nextStatus === "READY"
         ? {

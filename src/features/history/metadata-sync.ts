@@ -12,6 +12,21 @@ export type KitMetadataDraft = {
   tags: string[];
 };
 
+export type QueuedKitDraft = KitMetadataDraft & {
+  pinnedComment: string;
+};
+
+export type QueuedMetadataFieldKey = "title" | "caption" | "tags" | "pinnedComment";
+
+export type QueuedJobKitDiff = {
+  hasChanges: boolean;
+  changedFields: QueuedMetadataFieldKey[];
+  title: { before: string; after: string; changed: boolean };
+  caption: { before: string; after: string; changed: boolean };
+  tags: { before: string[]; after: string[]; changed: boolean };
+  pinnedComment: { before: string; after: string; changed: boolean };
+};
+
 export type MetadataFieldKey = "title" | "caption" | "tags";
 
 export type MetadataDiff = {
@@ -164,6 +179,127 @@ export function extractKitDraftForPlatform(
   };
 }
 
+export function extractQueuedKitDraftForPlatform(
+  importedKitJson: string | null | undefined,
+  platform: string,
+  fallbackTitle = ""
+): QueuedKitDraft | null {
+  const kit = safeJsonParse<Partial<ParsedHubzKit>>(importedKitJson);
+  if (!kit || typeof kit !== "object") return null;
+
+  if (platform === "YOUTUBE" || platform === "FACEBOOK") {
+    const base = extractKitDraftForPlatform(importedKitJson, platform, fallbackTitle);
+    if (!base) return null;
+    return {
+      ...base,
+      pinnedComment: normalizeText(kit.pinnedComment),
+    };
+  }
+
+  if (platform === "INSTAGRAM") {
+    const caption = normalizeText(
+      kit.instagramCaption || kit.socialCaption || kit.facebookCaption || kit.youtubeCaption
+    );
+    const pinnedComment = normalizeText(kit.pinnedComment);
+    if (!caption && !pinnedComment) return null;
+    return {
+      title: "",
+      titleVariants: [],
+      caption,
+      tags: [],
+      pinnedComment,
+    };
+  }
+
+  if (platform === "TIKTOK") {
+    const caption = normalizeText(
+      kit.tiktokCaption || kit.socialCaption || kit.instagramCaption || kit.youtubeCaption
+    );
+    if (!caption) return null;
+    return {
+      title: "",
+      titleVariants: [],
+      caption,
+      tags: [],
+      pinnedComment: "",
+    };
+  }
+
+  return null;
+}
+
+export function computeQueuedJobKitDiff(
+  queued: {
+    title: string | null;
+    caption: string;
+    tags?: string[];
+    pinnedComment?: string | null;
+  },
+  draft: {
+    title?: string | null;
+    titleVariants?: string[];
+    caption: string;
+    tags?: string[];
+    pinnedComment?: string | null;
+  },
+  platform: string
+): QueuedJobKitDiff {
+  const supportsTitle = platform === "YOUTUBE" || platform === "FACEBOOK";
+  const supportsPinnedComment =
+    platform === "YOUTUBE" || platform === "FACEBOOK" || platform === "INSTAGRAM";
+
+  let titleDiff = { before: "", after: "", changed: false };
+  let captionDiff = { before: "", after: "", changed: false };
+  let tagsDiff = { before: [] as string[], after: [] as string[], changed: false };
+
+  if (supportsTitle) {
+    const base = computeMetadataDiff(
+      { title: queued.title, caption: queued.caption, tags: queued.tags },
+      {
+        title: draft.title ?? null,
+        titleVariants: draft.titleVariants,
+        caption: draft.caption,
+        tags: draft.tags,
+      },
+      platform as RemoteEditablePlatform
+    );
+    titleDiff = base.title;
+    captionDiff = base.caption;
+    tagsDiff = base.tags;
+  } else {
+    const liveCaption = normalizeText(queued.caption);
+    const draftCaption = normalizeText(draft.caption).slice(0, 2200);
+    captionDiff = {
+      before: liveCaption,
+      after: draftCaption,
+      changed: liveCaption !== draftCaption,
+    };
+  }
+
+  const beforePinned = supportsPinnedComment ? normalizeText(queued.pinnedComment) : "";
+  const afterPinned = supportsPinnedComment ? normalizeText(draft.pinnedComment) : "";
+  const pinnedChanged = supportsPinnedComment && beforePinned !== afterPinned;
+
+  const changedFields: QueuedMetadataFieldKey[] = [];
+  if (titleDiff.changed) changedFields.push("title");
+  if (captionDiff.changed) changedFields.push("caption");
+  if (tagsDiff.changed) changedFields.push("tags");
+  if (pinnedChanged) changedFields.push("pinnedComment");
+
+  return {
+    hasChanges: changedFields.length > 0,
+    changedFields,
+    title: titleDiff,
+    caption: captionDiff,
+    tags: tagsDiff,
+    pinnedComment: {
+      before: beforePinned,
+      after: afterPinned,
+      changed: pinnedChanged,
+    },
+  };
+}
+
 export function computeMetadataDiff(
   live: { title: string | null; caption: string; tags?: string[] },
   draft: { title: string | null; titleVariants?: string[]; caption: string; tags?: string[] },
@@ -240,7 +376,7 @@ export function readMetadataUpdatedAt(
  * manual customizations are respected until the local kit changes again.
  */
 export function isKitDriftActionable(
-  diff: MetadataDiff | null | undefined,
+  diff: { hasChanges: boolean } | null | undefined,
   timestamps?: {
     metadataUpdatedAtIso?: string | null;
     kitUpdatedAtIso?: string | null;

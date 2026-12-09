@@ -7,6 +7,7 @@ import {
   partitionVideosByEligibility,
   prunePlatformsForSelection,
   resolvePlatformDraftCopy,
+  syncPlatformsForSelection,
 } from "./eligibility";
 
 const sampleVideos = [
@@ -167,4 +168,38 @@ test("prunePlatformsForSelection unchecks Instagram and TikTok for long-form-onl
     "INSTAGRAM",
     "TIKTOK",
   ]);
+});
+
+test("syncPlatformsForSelection auto-prunes IG/TT on long-form and restores them when a short video is added", () => {
+  const longVideo = { id: "lf-1", publishedPlatforms: [], durationMs: 360_000 };
+  const shortVideo = { id: "sh-1", publishedPlatforms: [], durationMs: 60_000 };
+
+  // Step 1: Select only long video -> IG & TT auto-pruned
+  const step1 = syncPlatformsForSelection({
+    selectedPlatforms: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"],
+    autoPrunedPlatforms: [],
+    selectedVideos: [longVideo],
+  });
+  assert.deepEqual(step1.selectedPlatforms, ["YOUTUBE", "FACEBOOK"]);
+  assert.deepEqual(step1.autoPrunedPlatforms, ["INSTAGRAM", "TIKTOK"]);
+  assert.deepEqual(step1.restoredPlatforms, []);
+
+  // Step 2: Add short video to same batch -> IG & TT auto-restored
+  const step2 = syncPlatformsForSelection({
+    selectedPlatforms: step1.selectedPlatforms,
+    autoPrunedPlatforms: step1.autoPrunedPlatforms,
+    selectedVideos: [longVideo, shortVideo],
+  });
+  assert.deepEqual(step2.selectedPlatforms, ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"]);
+  assert.deepEqual(step2.autoPrunedPlatforms, []);
+  assert.deepEqual(step2.restoredPlatforms, ["INSTAGRAM", "TIKTOK"]);
+
+  // Step 3: If user manually unchecked TikTok (not in autoPrunedPlatforms), adding a short does not re-check it
+  const step3 = syncPlatformsForSelection({
+    selectedPlatforms: ["YOUTUBE", "FACEBOOK"],
+    autoPrunedPlatforms: ["INSTAGRAM"],
+    selectedVideos: [longVideo, shortVideo],
+  });
+  assert.deepEqual(step3.selectedPlatforms, ["YOUTUBE", "FACEBOOK", "INSTAGRAM"]);
+  assert.deepEqual(step3.restoredPlatforms, ["INSTAGRAM"]);
 });

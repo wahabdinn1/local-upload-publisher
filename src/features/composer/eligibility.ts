@@ -50,6 +50,8 @@ export function canAnyVideoUsePlatform(
   );
 }
 
+const PLATFORM_ORDER: readonly Platform[] = ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"];
+
 export function prunePlatformsForSelection(
   selectedPlatforms: Platform[],
   selectedVideos: EligibilityVideo[]
@@ -61,6 +63,51 @@ export function prunePlatformsForSelection(
     (p) => !isShortFormOnlyPlatform(p) || canAnyVideoUsePlatform(selectedVideos, p)
   );
   return pruned.length === selectedPlatforms.length ? selectedPlatforms : pruned;
+}
+
+export function syncPlatformsForSelection(opts: {
+  selectedPlatforms: Platform[];
+  autoPrunedPlatforms: Platform[];
+  selectedVideos: EligibilityVideo[];
+}): {
+  selectedPlatforms: Platform[];
+  autoPrunedPlatforms: Platform[];
+  restoredPlatforms: Platform[];
+} {
+  const { selectedPlatforms, autoPrunedPlatforms, selectedVideos } = opts;
+  if (selectedVideos.length === 0) {
+    return { selectedPlatforms, autoPrunedPlatforms, restoredPlatforms: [] };
+  }
+
+  const nextSelectedSet = new Set<Platform>(selectedPlatforms);
+  const nextAutoPrunedSet = new Set<Platform>(autoPrunedPlatforms);
+  const restoredPlatforms: Platform[] = [];
+
+  for (const p of autoPrunedPlatforms) {
+    if (isShortFormOnlyPlatform(p) && canAnyVideoUsePlatform(selectedVideos, p)) {
+      nextSelectedSet.add(p);
+      nextAutoPrunedSet.delete(p);
+      restoredPlatforms.push(p);
+    }
+  }
+
+  const hasAnyLongForm = selectedVideos.some((v) => isLongFormDuration(v.durationMs));
+  if (hasAnyLongForm) {
+    for (const p of Array.from(nextSelectedSet)) {
+      if (isShortFormOnlyPlatform(p) && !canAnyVideoUsePlatform(selectedVideos, p)) {
+        nextSelectedSet.delete(p);
+        nextAutoPrunedSet.add(p);
+      }
+    }
+  }
+
+  const orderedSelected = PLATFORM_ORDER.filter((p) => nextSelectedSet.has(p));
+  const orderedAutoPruned = PLATFORM_ORDER.filter((p) => nextAutoPrunedSet.has(p));
+  return {
+    selectedPlatforms: orderedSelected,
+    autoPrunedPlatforms: orderedAutoPruned,
+    restoredPlatforms,
+  };
 }
 
 export function partitionVideosByEligibility<T extends EligibilityVideo>(

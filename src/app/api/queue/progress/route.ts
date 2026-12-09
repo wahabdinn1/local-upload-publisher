@@ -1,5 +1,9 @@
 import { NextResponse } from "next/server";
-import { extractKitDraftForPlatform } from "@/features/history/metadata-sync";
+import {
+  extractKitDraftForPlatform,
+  extractQueuedKitDraftForPlatform,
+  readMetadataUpdatedAt,
+} from "@/features/history/metadata-sync";
 import { resolveAllowedThumbnailRelPath } from "@/features/hubz-importer/parser";
 import { requireApiAuth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
@@ -43,6 +47,7 @@ export async function GET() {
             thumbnail9x16Path: true,
             thumbnail16x9Path: true,
             importedKitJson: true,
+            updatedAt: true,
             durationMs: true,
             width: true,
             height: true,
@@ -101,6 +106,11 @@ export async function GET() {
         j.platform === "YOUTUBE" || j.platform === "FACEBOOK"
           ? extractKitDraftForPlatform(j.video.importedKitJson, j.platform, displayTitle)
           : null;
+      const queuedKitDraft = extractQueuedKitDraftForPlatform(
+        j.video.importedKitJson,
+        j.platform,
+        displayTitle
+      );
       return {
         id: j.id,
         platform: j.platform,
@@ -120,6 +130,10 @@ export async function GET() {
         platformOptionsJson: j.platformOptionsJson,
         selectedThumbnailPath,
         kitDraft,
+        queuedKitDraft,
+        kitUpdatedAtIso: j.video.updatedAt.toISOString(),
+        metadataUpdatedAtIso:
+          readMetadataUpdatedAt(j.platformOptionsJson) ?? j.updatedAt.toISOString(),
         video: {
           id: j.video.id,
           sourceProjectSlug: j.video.sourceProjectSlug,
