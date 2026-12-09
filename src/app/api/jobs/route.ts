@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireApiAuth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
+import { resolveAllowedThumbnailRelPath } from "@/features/hubz-importer/parser";
 import { PLATFORMS } from "@/server/platforms/types";
 import { resolveQueuedJobStatus, validateForPlatform } from "@/server/publishing/validation";
 
@@ -150,6 +151,24 @@ export async function POST(request: Request) {
         continue;
       }
       seenInBatch.add(pairKey);
+
+      if (
+        typeof item.platformOptions.thumbnailPath === "string" &&
+        item.platformOptions.thumbnailPath.trim()
+      ) {
+        const allowedThumb = resolveAllowedThumbnailRelPath(
+          video,
+          item.platformOptions.thumbnailPath
+        );
+        if (!allowedThumb) {
+          validationErrors.push({
+            index: i,
+            platform: item.platform,
+            message: `${video.sourceProjectSlug ?? video.originalName}: Selected thumbnail does not belong to this video.`,
+          });
+          continue;
+        }
+      }
 
       const issues = validateForPlatform({
         platform: item.platform,

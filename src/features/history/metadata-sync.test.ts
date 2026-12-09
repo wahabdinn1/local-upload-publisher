@@ -19,12 +19,14 @@ test("extractKitDraftForPlatform extracts YouTube and Facebook drafts and ignore
 
   assert.deepEqual(extractKitDraftForPlatform(kitJson, "YOUTUBE"), {
     title: "New Catchy Title",
+    titleVariants: ["New Catchy Title", "Variant 2"],
     caption: "Updated YT description\n#sains",
     tags: ["sains", "kesehatan"],
   });
 
   assert.deepEqual(extractKitDraftForPlatform(kitJson, "FACEBOOK"), {
     title: "New Catchy Title",
+    titleVariants: ["New Catchy Title", "Variant 2"],
     caption: "Updated FB description",
     tags: [],
   });
@@ -67,6 +69,44 @@ test("computeMetadataDiff detects title, caption, and tags drift while ignoring 
   assert.deepEqual(drifted.changedFields, ["title", "caption", "tags"]);
   assert.equal(drifted.title.before, "Old Live Title");
   assert.equal(drifted.title.after, "New Draft Title");
+});
+
+test("computeMetadataDiff treats any matching kit titleVariant as up-to-date and preserves it on caption sync", () => {
+  const variantMatch = computeMetadataDiff(
+    {
+      title: "Variant 2",
+      caption: "Old description",
+      tags: ["sains"],
+    },
+    {
+      title: "Variant 1",
+      titleVariants: ["Variant 1", "Variant 2", "Variant 3"],
+      caption: "Updated description",
+      tags: ["sains"],
+    },
+    "YOUTUBE"
+  );
+  assert.equal(variantMatch.hasChanges, true);
+  assert.deepEqual(variantMatch.changedFields, ["caption"]);
+  assert.equal(variantMatch.title.changed, false);
+  assert.equal(variantMatch.title.after, "Variant 2");
+
+  const exactVariantOnly = computeMetadataDiff(
+    {
+      title: "Variant 3",
+      caption: "Updated description",
+      tags: ["sains"],
+    },
+    {
+      title: "Variant 1",
+      titleVariants: ["Variant 1", "Variant 2", "Variant 3"],
+      caption: "Updated description",
+      tags: ["sains"],
+    },
+    "YOUTUBE"
+  );
+  assert.equal(exactVariantOnly.hasChanges, false);
+  assert.deepEqual(exactVariantOnly.changedFields, []);
 });
 
 test("appendMetadataChangelog prepends newest entry, caps history length, and reads newest-first", () => {

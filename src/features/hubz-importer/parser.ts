@@ -1,10 +1,38 @@
 import { z } from "zod";
 
+export const hubzThumbnailVariantSchema = z
+  .object({
+    id: z.string().optional(),
+    label: z.string().min(1),
+    file: z.string().min(1).optional(),
+    filename: z.string().min(1).optional(),
+    hook: z.string().optional(),
+    titleIndex: z.number().int().min(0).optional(),
+    path: z.string().optional(),
+  })
+  .transform((val) => {
+    const resolvedFile = (val.file ?? val.filename ?? "").trim();
+    return {
+      ...(val.id ? { id: val.id } : {}),
+      label: val.label,
+      file: resolvedFile,
+      ...(val.hook ? { hook: val.hook } : {}),
+      ...(val.titleIndex !== undefined ? { titleIndex: val.titleIndex } : {}),
+      ...(val.path ? { path: val.path } : {}),
+    };
+  })
+  .refine((val) => val.file.length > 0, {
+    message: "Thumbnail variant requires a non-empty file name",
+  });
+
+export type HubzThumbnailVariant = z.infer<typeof hubzThumbnailVariantSchema>;
+
 export const parsedHubzKitSchema = z.object({
   projectTitle: z.string().default(""),
   niche: z.string().default(""),
   language: z.string().default("id"),
   titleVariants: z.array(z.string()).default([]),
+  thumbnailVariants: z.array(hubzThumbnailVariantSchema).default([]),
   youtubeCaption: z.string().default(""),
   youtubeHashtags: z.array(z.string()).default([]),
   facebookCaption: z.string().default(""),
@@ -212,4 +240,56 @@ export function parseHubzMetadataMarkdown(markdown: string): ParsedHubzKit {
 export function parseHubzKitJson(jsonText: string): ParsedHubzKit {
   const parsed = JSON.parse(jsonText);
   return parsedHubzKitSchema.parse(parsed);
+}
+
+/**
+ * Lists all deduplicated relative thumbnail paths owned by a video (primary
+ * 16:9 / 9:16 thumbnails plus any imported `kit.thumbnailVariants[].path`).
+ */
+export function listAllowedThumbnailRelPaths(video: {
+  thumbnail16x9Path?: string | null;
+  thumbnail9x16Path?: string | null;
+  importedKitJson?: string | null;
+}): string[] {
+  const allowed = new Set<string>();
+  if (video.thumbnail16x9Path) allowed.add(video.thumbnail16x9Path);
+  if (video.thumbnail9x16Path) allowed.add(video.thumbnail9x16Path);
+
+  if (video.importedKitJson) {
+    try {
+      const parsed = JSON.parse(video.importedKitJson) as {
+        thumbnailVariants?: Array<{ path?: unknown }>;
+      };
+      if (Array.isArray(parsed?.thumbnailVariants)) {
+        for (const item of parsed.thumbnailVariants) {
+          if (typeof item?.path === "string" && item.path.trim()) {
+            allowed.add(item.path.trim());
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed kit JSON; fall back to primary thumbnails only
+    }
+  }
+
+  return Array.from(allowed);
+}
+
+/**
+ * Validates that a requested relative thumbnail path actually belongs to the
+ * given video (either its primary 16:9 / 9:16 thumbnail or one of its imported
+ * kit `thumbnailVariants`). Returns the validated relative path or `null`.
+ */
+export function resolveAllowedThumbnailRelPath(
+  video: {
+    thumbnail16x9Path?: string | null;
+    thumbnail9x16Path?: string | null;
+    importedKitJson?: string | null;
+  },
+  requestedRelPath: unknown
+): string | null {
+  if (typeof requestedRelPath !== "string") return null;
+  const trimmed = requestedRelPath.trim();
+  if (!trimmed) return null;
+  return listAllowedThumbnailRelPaths(video).includes(trimmed) ? trimmed : null;
 }

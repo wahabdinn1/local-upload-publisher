@@ -72,6 +72,7 @@ export type HistoryJobItem = {
   durationMs: number | null;
   isLandscape?: boolean;
   thumbnailPath: string | null;
+  selectedThumbnailPath?: string | null;
   hasLocalThumbnail: boolean;
   youtubeTags: string[];
   kitDraft: KitMetadataDraft | null;
@@ -281,7 +282,7 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
 
     try {
       for (let i = 0; i < targets.length; i++) {
-        const { job } = targets[i];
+        const { job, kitDiff } = targets[i];
         patchSnapshot(job.id, { status: "syncing" });
         setBulkSyncProgress({
           done: i,
@@ -303,13 +304,14 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
           });
           continue;
         }
+        const syncedTitle = kitDiff?.title.after || draft.title || null;
         try {
           const isYouTube = job.platform === "YOUTUBE";
           const res = await fetch(`/api/jobs/${job.id}/remote-metadata`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              title: draft.title || null,
+              title: syncedTitle,
               caption: draft.caption,
               source: "kit_sync",
               ...(isYouTube
@@ -328,7 +330,7 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
             succeeded += 1;
             patchSnapshot(job.id, { status: "ok" });
             const entryUpdate = {
-              title: draft.title || null,
+              title: syncedTitle,
               caption: draft.caption,
               ...(isYouTube ? { tags: draft.tags } : {}),
               changelogEntry: data.changelogEntry,
@@ -970,6 +972,7 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
                             initialTitle={job.title ?? job.displayTitle}
                             initialCaption={job.caption}
                             initialTags={job.youtubeTags}
+                            initialThumbnailPath={job.selectedThumbnailPath ?? null}
                             kitDraft={job.kitDraft}
                             autoLoadKitDraft={Boolean(kitDiff?.hasChanges)}
                             hasLocalThumbnail={job.hasLocalThumbnail}
@@ -985,6 +988,14 @@ export function HistoryClient({ initialJobs }: { initialJobs: HistoryJobItem[] }
                                         displayTitle: next.title || item.displayTitle,
                                         caption: next.caption,
                                         youtubeTags: next.tags ?? item.youtubeTags,
+                                        ...(next.thumbnailPath
+                                          ? {
+                                              selectedThumbnailPath: next.thumbnailPath,
+                                              thumbnailPath: item.isLandscape
+                                                ? next.thumbnailPath
+                                                : item.thumbnailPath,
+                                            }
+                                          : {}),
                                         changelog: next.changelogEntry
                                           ? [next.changelogEntry, ...item.changelog]
                                           : item.changelog,

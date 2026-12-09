@@ -3,10 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseHubzMetadataMarkdown } from "./parser";
+import {
+  listAllowedThumbnailRelPaths,
+  parseHubzMetadataMarkdown,
+  resolveAllowedThumbnailRelPath,
+} from "./parser";
 import {
   buildZeroCopyStoragePath,
   discoverHubzProjectDirs,
+  discoverPublishingThumbnailVariants,
   findHubzProjectDirBySlug,
   hasHubzKitChanged,
   hasHubzVideoChanged,
@@ -427,4 +432,61 @@ test("selectPrimaryMediaFile ignores raw/mixed/loudnorm/test intermediates and p
     ),
     "s2-03-demo-v7-final.mp4"
   );
+});
+
+test("discoverPublishingThumbnailVariants detects Bet A/B/C, preserves hook/titleIndex, and rejects unsafe filenames", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hubz-thumbs-"));
+  try {
+    fs.writeFileSync(path.join(dir, "thumbnail-16x9.png"), "a");
+    fs.writeFileSync(path.join(dir, "thumbnail-bet-b.png"), "b");
+    fs.writeFileSync(path.join(dir, "bet_b.png"), "b-alt");
+    fs.writeFileSync(path.join(dir, "bet_c.png"), "c");
+    fs.writeFileSync(path.join(dir, "thumbnail-16x9-v1-old.png"), "old");
+
+    const found = discoverPublishingThumbnailVariants(dir, [
+      { id: "bet-a", label: "Bet A", file: "thumbnail-16x9.png", hook: "HOOK A!", titleIndex: 0 },
+      { id: "bet-b", label: "Bet B", file: "bet_b.png", hook: "HOOK B!", titleIndex: 1 },
+      { label: "Escape", file: "../secret.png" },
+    ]);
+    assert.deepEqual(
+      found.map((x) => ({
+        id: x.id,
+        label: x.label,
+        file: x.file,
+        ...(x.hook ? { hook: x.hook } : {}),
+        titleIndex: x.titleIndex,
+      })),
+      [
+        { id: "bet-a", label: "Bet A", file: "thumbnail-16x9.png", hook: "HOOK A!", titleIndex: 0 },
+        { id: "bet-b", label: "Bet B", file: "bet_b.png", hook: "HOOK B!", titleIndex: 1 },
+        { id: "bet-c", label: "Bet C", file: "bet_c.png", titleIndex: 2 },
+      ]
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveAllowedThumbnailRelPath only accepts thumbnails owned by the video", () => {
+  const video = {
+    thumbnail16x9Path: "thumbnails/a.png",
+    thumbnail9x16Path: "thumbnails/vertical.png",
+    importedKitJson: JSON.stringify({
+      thumbnailVariants: [
+        { id: "bet-a", label: "Bet A", file: "thumbnail-16x9.png", path: "thumbnails/a.png" },
+        { id: "bet-b", label: "Bet B", file: "thumbnail-bet-b.png", path: "thumbnails/b.png" },
+      ],
+    }),
+  };
+
+  assert.deepEqual(listAllowedThumbnailRelPaths(video), [
+    "thumbnails/a.png",
+    "thumbnails/vertical.png",
+    "thumbnails/b.png",
+  ]);
+  assert.equal(resolveAllowedThumbnailRelPath(video, "thumbnails/a.png"), "thumbnails/a.png");
+  assert.equal(resolveAllowedThumbnailRelPath(video, "thumbnails/b.png"), "thumbnails/b.png");
+  assert.equal(resolveAllowedThumbnailRelPath(video, "thumbnails/other.png"), null);
+  assert.equal(resolveAllowedThumbnailRelPath(video, "../.env"), null);
+  assert.equal(resolveAllowedThumbnailRelPath(video, ""), null);
 });

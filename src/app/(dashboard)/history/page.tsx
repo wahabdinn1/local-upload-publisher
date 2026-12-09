@@ -3,6 +3,7 @@ import {
   extractKitDraftForPlatform,
   readMetadataChangelog,
 } from "@/features/history/metadata-sync";
+import { resolveAllowedThumbnailRelPath } from "@/features/hubz-importer/parser";
 import { prisma } from "@/lib/prisma";
 import { resolveEffectiveCalendarDate } from "@/lib/time";
 import { resolveVideoDisplayTitle } from "@/lib/video-title";
@@ -128,6 +129,22 @@ function readYouTubeTags(platformOptionsJson: string): string[] {
   return [];
 }
 
+function readSelectedThumbnailPath(
+  platformOptionsJson: string,
+  video: {
+    thumbnail16x9Path?: string | null;
+    thumbnail9x16Path?: string | null;
+    importedKitJson?: string | null;
+  }
+): string | null {
+  try {
+    const parsed = JSON.parse(platformOptionsJson || "{}") as { thumbnailPath?: unknown };
+    return resolveAllowedThumbnailRelPath(video, parsed.thumbnailPath);
+  } catch {
+    return null;
+  }
+}
+
 export default async function HistoryPage() {
   const jobs = await prisma.publishJob.findMany({
     where: {
@@ -160,9 +177,10 @@ export default async function HistoryPage() {
     });
     const isLandscape =
       job.video.width != null && job.video.height != null && job.video.width > job.video.height;
+    const selectedThumbnailPath = readSelectedThumbnailPath(job.platformOptionsJson, job.video);
     const thumbnailPath = isLandscape
-      ? job.video.thumbnail16x9Path || job.video.thumbnail9x16Path
-      : job.video.thumbnail9x16Path || job.video.thumbnail16x9Path;
+      ? selectedThumbnailPath || job.video.thumbnail16x9Path || job.video.thumbnail9x16Path
+      : job.video.thumbnail9x16Path || selectedThumbnailPath || job.video.thumbnail16x9Path;
 
     return {
       id: job.id,
@@ -182,7 +200,10 @@ export default async function HistoryPage() {
       durationMs: job.video.durationMs,
       isLandscape,
       thumbnailPath,
-      hasLocalThumbnail: Boolean(job.video.thumbnail16x9Path || job.video.thumbnail9x16Path),
+      selectedThumbnailPath,
+      hasLocalThumbnail: Boolean(
+        selectedThumbnailPath || job.video.thumbnail16x9Path || job.video.thumbnail9x16Path
+      ),
       youtubeTags: job.platform === "YOUTUBE" ? readYouTubeTags(job.platformOptionsJson) : [],
       kitDraft: extractKitDraftForPlatform(
         job.video.importedKitJson,

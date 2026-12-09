@@ -6,6 +6,7 @@ import { getEnv } from "@/lib/env";
 import { resolveSafeMediaPath } from "@/lib/media/ffprobe";
 import { getValidGoogleAccessToken } from "@/lib/oauth/google";
 import { getValidMetaAccountToken } from "@/lib/oauth/meta";
+import { resolveAllowedThumbnailRelPath } from "@/features/hubz-importer/parser";
 import { prisma } from "@/lib/prisma";
 import { safeJsonParse } from "@/lib/utils";
 import {
@@ -22,6 +23,7 @@ const remoteMetadataSchema = z.object({
   caption: z.string().min(1, "Description/caption is required.").max(5000),
   tags: z.array(z.string()).optional(),
   reuploadThumbnail: z.boolean().optional(),
+  thumbnailPath: z.string().optional(),
   source: z.enum(["manual", "kit_sync"]).optional(),
 });
 
@@ -62,6 +64,7 @@ export async function POST(
         select: {
           thumbnail16x9Path: true,
           thumbnail9x16Path: true,
+          importedKitJson: true,
         },
       },
     },
@@ -134,10 +137,25 @@ export async function POST(
         : undefined;
 
   let thumbPath: string | null = null;
+  let chosenThumbRel: string | null = null;
   if (isYouTube && parsed.data.reuploadThumbnail) {
-    const rel = job.video.thumbnail16x9Path || job.video.thumbnail9x16Path;
-    if (rel) {
-      const candidate = resolveSafeMediaPath(rel);
+    if (parsed.data.thumbnailPath?.trim()) {
+      const validated = resolveAllowedThumbnailRelPath(job.video, parsed.data.thumbnailPath);
+      if (!validated) {
+        return NextResponse.json(
+          { error: "Selected thumbnail does not belong to this video." },
+          { status: 400 }
+        );
+      }
+      chosenThumbRel = validated;
+    } else {
+      chosenThumbRel =
+        resolveAllowedThumbnailRelPath(job.video, currentOpts.thumbnailPath) ||
+        job.video.thumbnail16x9Path ||
+        job.video.thumbnail9x16Path;
+    }
+    if (chosenThumbRel) {
+      const candidate = resolveSafeMediaPath(chosenThumbRel);
       if (fs.existsSync(/*turbopackIgnore: true*/ candidate)) {
         thumbPath = candidate;
       }
@@ -203,9 +221,10 @@ export async function POST(
     },
     platform
   );
+  const thumbnailUploaded = Boolean(thumbPath) && thumbnailNote === "Thumbnail uploaded";
   const changedFields: MetadataChangelogEntry["fields"] = [
     ...diff.changedFields,
-    ...(thumbPath ? (["thumbnail"] as const) : []),
+    ...(thumbnailUploaded ? (["thumbnail"] as const) : []),
   ];
   const nowIso = new Date().toISOString();
   const changelogEntry: MetadataChangelogEntry = {
@@ -228,6 +247,7 @@ export async function POST(
   const nextOpts: Record<string, unknown> = {
     ...currentOpts,
     ...(isYouTube && nextTags !== undefined ? { tags: nextTags } : {}),
+    ...(isYouTube && thumbnailUploaded && chosenThumbRel ? { thumbnailPath: chosenThumbRel } : {}),
     metadataUpdatedAt: nowIso,
     metadataChangelog: appendMetadataChangelog(currentOpts, changelogEntry),
   };
@@ -258,6 +278,7 @@ export async function POST(
   return NextResponse.json({
     job: updated,
     changelogEntry,
+    thumbnailUploaded,
     message: thumbnailNote
       ? `${label} metadata updated (${thumbnailNote}).`
       : `${label} metadata updated.`,

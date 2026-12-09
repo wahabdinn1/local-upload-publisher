@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { resolveAllowedThumbnailRelPath } from "../features/hubz-importer/parser";
 import { resolveVideoMediaFilePath } from "../features/hubz-importer/scanner";
 import { getEnv } from "../lib/env";
 import { resolveSafeMediaPath } from "../lib/media/ffprobe";
@@ -170,6 +171,13 @@ async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextDu
       );
     }
 
+    const selectedThumbRel = resolveAllowedThumbnailRelPath(
+      job.video,
+      platformOptions.thumbnailPath
+    );
+    const effectiveThumb16x9Rel = selectedThumbRel ?? job.video.thumbnail16x9Path;
+    const effectiveThumb9x16Rel = job.video.thumbnail9x16Path;
+
     const result = await adapter.publishOrSchedule({
       jobId: job.id,
       filePath: resolvedFilePath,
@@ -177,11 +185,11 @@ async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextDu
       width: job.video.width,
       height: job.video.height,
       sizeBytes: job.video.sizeBytes,
-      thumbnail9x16Path: job.video.thumbnail9x16Path
-        ? resolveSafeMediaPath(job.video.thumbnail9x16Path)
+      thumbnail9x16Path: effectiveThumb9x16Rel
+        ? resolveSafeMediaPath(effectiveThumb9x16Rel)
         : null,
-      thumbnail16x9Path: job.video.thumbnail16x9Path
-        ? resolveSafeMediaPath(job.video.thumbnail16x9Path)
+      thumbnail16x9Path: effectiveThumb16x9Rel
+        ? resolveSafeMediaPath(effectiveThumb16x9Rel)
         : null,
       subtitlePath: job.video.subtitlePath
         ? resolveSafeMediaPath(job.video.subtitlePath)

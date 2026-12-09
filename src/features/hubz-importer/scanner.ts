@@ -11,6 +11,7 @@ import {
 import { prisma } from "@/lib/prisma";
 import { safeJsonParse } from "@/lib/utils";
 import {
+  type HubzThumbnailVariant,
   ParsedHubzKit,
   parseHubzKitJson,
   parseHubzMetadataMarkdown,
@@ -149,6 +150,108 @@ function readProjectKit(publishingDir: string): ParsedHubzKit | null {
     return parseHubzMetadataMarkdown(fs.readFileSync(metadataPath, "utf8"));
   }
   return null;
+}
+
+const CANONICAL_THUMB_BETS: Array<{
+  id: string;
+  label: string;
+  titleIndex: number;
+  filenames: string[];
+}> = [
+  { id: "bet-a", label: "Bet A", titleIndex: 0, filenames: ["thumbnail-16x9.png"] },
+  { id: "bet-b", label: "Bet B", titleIndex: 1, filenames: ["thumbnail-bet-b.png", "bet_b.png"] },
+  { id: "bet-c", label: "Bet C", titleIndex: 2, filenames: ["thumbnail-bet-c.png", "bet_c.png"] },
+];
+
+function isSafeSingleBasename(name: string): boolean {
+  if (!name || name.includes("/") || name.includes("\\") || name.includes("..")) {
+    return false;
+  }
+  return path.basename(name) === name && /\.(png|jpe?g|webp)$/i.test(name);
+}
+
+/**
+ * Discovers multi-thumbnail bet files inside a project's `publishing/` folder.
+ * Supports canonical `thumbnail-16x9.png`, `thumbnail-bet-b.png` (`bet_b.png`),
+ * `thumbnail-bet-c.png` (`bet_c.png`), plus explicit entries declared in
+ * `kit.thumbnailVariants` (`{ id, label, file, hook, titleIndex }`).
+ */
+export function discoverPublishingThumbnailVariants(
+  publishingDir: string,
+  declaredVariants?: HubzThumbnailVariant[]
+): Array<{
+  id?: string;
+  label: string;
+  file: string;
+  hook?: string;
+  titleIndex?: number;
+  fullPath: string;
+}> {
+  const discovered: Array<{
+    id?: string;
+    label: string;
+    file: string;
+    hook?: string;
+    titleIndex?: number;
+    fullPath: string;
+  }> = [];
+  const seen = new Set<string>();
+  const seenIds = new Set<string>();
+
+  const tryAdd = (meta: {
+    id?: string;
+    label: string;
+    file: string;
+    hook?: string;
+    titleIndex?: number;
+  }) => {
+    if (!isSafeSingleBasename(meta.file)) return false;
+    const key = meta.file.toLowerCase();
+    if (seen.has(key)) return true;
+    const fullPath = path.join(publishingDir, meta.file);
+    if (!fs.existsSync(/*turbopackIgnore: true*/ fullPath)) return false;
+    seen.add(key);
+    if (meta.id?.trim()) seenIds.add(meta.id.trim().toLowerCase());
+    discovered.push({
+      ...(meta.id ? { id: meta.id } : {}),
+      label: meta.label.trim() || meta.file,
+      file: meta.file,
+      ...(meta.hook ? { hook: meta.hook } : {}),
+      ...(meta.titleIndex !== undefined ? { titleIndex: meta.titleIndex } : {}),
+      fullPath,
+    });
+    return true;
+  };
+
+  if (Array.isArray(declaredVariants)) {
+    for (const item of declaredVariants) {
+      tryAdd({
+        id: item.id,
+        label: item.label,
+        file: item.file,
+        hook: item.hook,
+        titleIndex: item.titleIndex,
+      });
+    }
+  }
+
+  for (const bet of CANONICAL_THUMB_BETS) {
+    if (seenIds.has(bet.id)) continue;
+    for (const candidate of bet.filenames) {
+      if (
+        tryAdd({
+          id: bet.id,
+          label: bet.label,
+          file: candidate,
+          titleIndex: bet.titleIndex,
+        })
+      ) {
+        break;
+      }
+    }
+  }
+
+  return discovered;
 }
 
 export type DiscoveredHubzProject = {
@@ -506,6 +609,35 @@ export async function importHubzProjects(slugs: string[]) {
         : null;
 
       const kit = readProjectKit(publishingDir);
+      let importedKit: ParsedHubzKit | null = kit;
+      if (importedKit) {
+        const discoveredThumbs = discoverPublishingThumbnailVariants(
+          publishingDir,
+          importedKit.thumbnailVariants
+        );
+        if (discoveredThumbs.length > 0) {
+          const importedVariants: HubzThumbnailVariant[] = discoveredThumbs.map((item) => {
+            const isPrimary16x9 =
+              item.file.toLowerCase() === "thumbnail-16x9.png" && Boolean(thumbnail16x9Path);
+            const relPath = isPrimary16x9
+              ? thumbnail16x9Path!
+              : copyTracked(
+                  item.fullPath,
+                  "thumbnails",
+                  path.extname(item.file).toLowerCase() || ".png"
+                );
+            return {
+              ...(item.id ? { id: item.id } : {}),
+              label: item.label,
+              file: item.file,
+              ...(item.hook ? { hook: item.hook } : {}),
+              ...(item.titleIndex !== undefined ? { titleIndex: item.titleIndex } : {}),
+              path: relPath,
+            };
+          });
+          importedKit = { ...importedKit, thumbnailVariants: importedVariants };
+        }
+      }
       const stat = fs.statSync(/*turbopackIgnore: true*/ mp4Path);
 
       const video = await prisma.video.create({
@@ -526,7 +658,7 @@ export async function importHubzProjects(slugs: string[]) {
           videoCodec: probe.videoCodec,
           audioCodec: probe.audioCodec,
           checksumSha256,
-          importedKitJson: kit ? JSON.stringify(kit) : null,
+          importedKitJson: importedKit ? JSON.stringify(importedKit) : null,
         },
       });
 
@@ -722,7 +854,6 @@ export async function refreshImportedHubzMetadata(
       kitFileMtimeMs !== null &&
       kitFileMtimeMs <= video.updatedAt.getTime();
     const nextKit = skipKitParse ? null : readProjectKit(publishingDir);
-    const kitChanged = skipKitParse ? false : hasHubzKitChanged(video.importedKitJson, nextKit);
 
     const mp4Src = discovered?.mp4Path ?? findPrimaryMp4(outDir, slug);
     const hasProcessingJob = video.jobs.length > 0;
@@ -846,12 +977,99 @@ export async function refreshImportedHubzMetadata(
       if (sidecar.oldFullPathToRemove) oldFullPathsToRemove.push(sidecar.oldFullPathToRemove);
     }
 
+    let existingParsedKit: ParsedHubzKit | null = null;
+    if (video.importedKitJson) {
+      try {
+        existingParsedKit = parseHubzKitJson(video.importedKitJson);
+      } catch {
+        existingParsedKit = null;
+      }
+    }
+    const baseKit: ParsedHubzKit | null = skipKitParse ? existingParsedKit : nextKit;
+    const prevVariantsByFilename = new Map<string, string>();
+    for (const prev of existingParsedKit?.thumbnailVariants ?? []) {
+      if (prev.file && prev.path) {
+        prevVariantsByFilename.set(prev.file.toLowerCase(), prev.path);
+      }
+    }
+
+    let finalKit: ParsedHubzKit | null = baseKit;
+    let thumbVariantsChanged = false;
+    if (!hasProcessingJob && baseKit) {
+      const discoveredThumbs = discoverPublishingThumbnailVariants(
+        publishingDir,
+        baseKit.thumbnailVariants
+      );
+      const nextVariants: HubzThumbnailVariant[] = [];
+      const keptRelPaths = new Set<string>();
+      if (thumb16x9Res.nextRelPath) keptRelPaths.add(thumb16x9Res.nextRelPath);
+      if (thumb9x16Res.nextRelPath) keptRelPaths.add(thumb9x16Res.nextRelPath);
+
+      for (const item of discoveredThumbs) {
+        const isPrimary16x9 =
+          item.file.toLowerCase() === "thumbnail-16x9.png" &&
+          Boolean(thumb16x9Res.nextRelPath);
+        if (isPrimary16x9) {
+          nextVariants.push({
+            ...(item.id ? { id: item.id } : {}),
+            label: item.label,
+            file: item.file,
+            ...(item.hook ? { hook: item.hook } : {}),
+            ...(item.titleIndex !== undefined ? { titleIndex: item.titleIndex } : {}),
+            path: thumb16x9Res.nextRelPath!,
+          });
+          keptRelPaths.add(thumb16x9Res.nextRelPath!);
+          continue;
+        }
+        const prevRel = prevVariantsByFilename.get(item.file.toLowerCase()) ?? null;
+        const ext = path.extname(item.file).toLowerCase() || ".png";
+        const res = await prepareReplacedAssetIfChanged(
+          item.fullPath,
+          prevRel,
+          "thumbnails",
+          ext,
+          sidecarOpts
+        );
+        if (res.newFullPath) newlyCopiedFullPaths.push(res.newFullPath);
+        if (res.oldFullPathToRemove) oldFullPathsToRemove.push(res.oldFullPathToRemove);
+        if (res.changed) thumbVariantsChanged = true;
+        if (res.nextRelPath) {
+          keptRelPaths.add(res.nextRelPath);
+          nextVariants.push({
+            ...(item.id ? { id: item.id } : {}),
+            label: item.label,
+            file: item.file,
+            ...(item.hook ? { hook: item.hook } : {}),
+            ...(item.titleIndex !== undefined ? { titleIndex: item.titleIndex } : {}),
+            path: res.nextRelPath,
+          });
+        }
+      }
+
+      for (const prevRel of prevVariantsByFilename.values()) {
+        if (!keptRelPaths.has(prevRel)) {
+          try {
+            const oldFull = resolveSafeMediaPath(prevRel);
+            if (fs.existsSync(/*turbopackIgnore: true*/ oldFull)) {
+              oldFullPathsToRemove.push(oldFull);
+            }
+          } catch {
+            // ignore invalid stored path
+          }
+        }
+      }
+
+      finalKit = { ...baseKit, thumbnailVariants: nextVariants };
+    }
+
+    const effectiveKitChanged = hasHubzKitChanged(video.importedKitJson, finalKit);
+
     const changedFields: string[] = [];
     if (videoUpdateData) changedFields.push("video");
-    if (kitChanged) changedFields.push("metadata");
+    if (effectiveKitChanged) changedFields.push("metadata");
     if (srtRes.changed) changedFields.push("subtitle");
     if (thumb9x16Res.changed) changedFields.push("thumbnail9x16");
-    if (thumb16x9Res.changed) changedFields.push("thumbnail16x9");
+    if (thumb16x9Res.changed || thumbVariantsChanged) changedFields.push("thumbnail16x9");
 
     if (changedFields.length === 0) {
       unchanged += 1;
@@ -864,7 +1082,9 @@ export async function refreshImportedHubzMetadata(
         where: { id: video.id },
         data: {
           ...(videoUpdateData ?? {}),
-          ...(kitChanged ? { importedKitJson: nextKit ? JSON.stringify(nextKit) : null } : {}),
+          ...(effectiveKitChanged
+            ? { importedKitJson: finalKit ? JSON.stringify(finalKit) : null }
+            : {}),
           ...(srtRes.changed ? { subtitlePath: srtRes.nextRelPath } : {}),
           ...(thumb9x16Res.changed ? { thumbnail9x16Path: thumb9x16Res.nextRelPath } : {}),
           ...(thumb16x9Res.changed ? { thumbnail16x9Path: thumb16x9Res.nextRelPath } : {}),

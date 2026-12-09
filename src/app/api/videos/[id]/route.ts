@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { requireApiAuth } from "@/lib/auth";
 import { resolveSafeMediaPath } from "@/lib/media/ffprobe";
 import { prisma } from "@/lib/prisma";
+import { listAllowedThumbnailRelPaths } from "@/features/hubz-importer/parser";
 import { isZeroCopyHubzStoragePath } from "@/features/hubz-importer/scanner";
 
 export async function DELETE(
@@ -45,15 +46,17 @@ export async function DELETE(
   }
 
   const { video } = result;
-  for (const rel of [
-    // Never unlink original MP4 in HUBZ_PROJECTS_ROOT when using zero-copy storagePath
-    isZeroCopyHubzStoragePath(video.storagePath) ? null : video.storagePath,
-    video.thumbnail9x16Path,
-    video.thumbnail16x9Path,
-    video.subtitlePath,
-    `derivatives/ig-hd-${video.id}.mp4`,
-  ]) {
-    if (!rel) continue;
+  const cleanupRelPaths = new Set<string>(
+    [
+      // Never unlink original MP4 in HUBZ_PROJECTS_ROOT when using zero-copy storagePath
+      isZeroCopyHubzStoragePath(video.storagePath) ? null : video.storagePath,
+      ...listAllowedThumbnailRelPaths(video),
+      video.subtitlePath,
+      `derivatives/ig-hd-${video.id}.mp4`,
+    ].filter((rel): rel is string => Boolean(rel))
+  );
+
+  for (const rel of cleanupRelPaths) {
     try {
       const fullPath = resolveSafeMediaPath(rel);
       if (fs.existsSync(fullPath)) fs.unlinkSync(fullPath);

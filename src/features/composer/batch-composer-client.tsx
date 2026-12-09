@@ -18,6 +18,10 @@ import {
 } from "lucide-react";
 import { PlatformBadge } from "@/components/platform-badge";
 import {
+  ThumbnailVariantPicker,
+  type ThumbnailVariantOption,
+} from "@/components/thumbnail-variant-picker";
+import {
   applyVariantToInstagramCaption,
   canAnyVideoUsePlatform,
   countEligibleJobs,
@@ -89,6 +93,7 @@ type VideoDraft = {
   instagramShareToFeed: boolean;
   youtubeUploadCaptions: boolean;
   youtubeUploadThumbnail: boolean;
+  selectedThumbnailPath: string;
 };
 
 function defaultStartWib(): string {
@@ -107,6 +112,17 @@ function buildInitialDraft(
     video.kit?.titleVariants[0] ||
     video.kit?.projectTitle ||
     video.originalName.replace(/\.[^.]+$/, "");
+  const isLandscape =
+    video.width != null && video.height != null && video.width > video.height;
+  const kitThumbs = (video.kit?.thumbnailVariants ?? []).filter((t) =>
+    Boolean(t.path && t.path.trim())
+  );
+  const defaultThumbPath =
+    kitThumbs[0]?.path ||
+    (isLandscape
+      ? video.thumbnail16x9Path || video.thumbnail9x16Path
+      : video.thumbnail9x16Path || video.thumbnail16x9Path) ||
+    "";
   return {
     youtubeTitle: defaultTitle,
     facebookTitle: defaultTitle,
@@ -141,7 +157,10 @@ function buildInitialDraft(
     fbStoryStartOffsetSec: "0",
     instagramShareToFeed: true,
     youtubeUploadCaptions: Boolean(video.subtitlePath),
-    youtubeUploadThumbnail: Boolean(video.thumbnail16x9Path || video.thumbnail9x16Path),
+    youtubeUploadThumbnail: Boolean(
+      defaultThumbPath || video.thumbnail16x9Path || video.thumbnail9x16Path
+    ),
+    selectedThumbnailPath: defaultThumbPath,
   };
 }
 
@@ -188,13 +207,13 @@ const INTERVAL_LABELS: Record<string, string> = {
 };
 
 const FB_MODE_LABELS: Record<"REELS" | "VIDEO", string> = {
-  REELS: "Facebook Reels API (strict 3–90s)",
+  REELS: "Facebook Reels API (strict 3 to 90s)",
   VIDEO: "Page Video Fallback (> 90s supported)",
 };
 
 const TT_MODE_LABELS: Record<"DIRECT_POST" | "INBOX_DRAFT", string> = {
-  DIRECT_POST: "Direct Post (video.publish — posts with caption)",
-  INBOX_DRAFT: "Inbox Drafts (video.upload — finish in TikTok app)",
+  DIRECT_POST: "Direct Post (video.publish: posts with caption)",
+  INBOX_DRAFT: "Inbox Drafts (video.upload: finish in TikTok app)",
 };
 
 export function BatchComposerClient({
@@ -475,11 +494,21 @@ export function BatchComposerClient({
                 selfDeclaredMadeForKids: false,
                 uploadCaptions: d.youtubeUploadCaptions,
                 uploadThumbnail: d.youtubeUploadThumbnail,
+                ...(d.youtubeUploadThumbnail && d.selectedThumbnailPath
+                  ? { thumbnailPath: d.selectedThumbnailPath }
+                  : {}),
                 autoPostComment: shouldAutoComment,
               }
             : platform === "FACEBOOK"
               ? {
                   postMode: d.facebookPostMode,
+                  ...(d.facebookPostMode === "VIDEO" &&
+                  d.selectedThumbnailPath &&
+                  ((video.width != null && video.height != null && video.width > video.height) ||
+                    (video.kit?.thumbnailVariants?.filter((t) => Boolean(t.path?.trim())).length ??
+                      0) > 1)
+                    ? { thumbnailPath: d.selectedThumbnailPath }
+                    : {}),
                   autoPostComment: shouldAutoComment,
                   autoPostFbStory: d.autoPostFbStory,
                   ...(d.autoPostFbStory
@@ -837,7 +866,7 @@ export function BatchComposerClient({
                     {completedEntries.map(({ video }) => (
                       <li
                         key={video.id}
-                        className="flex items-center justify-between gap-2 rounded-base border-2 border-border bg-muted/60 px-2.5 py-1.5 text-xs"
+                        className="flex items-center justify-between gap-2 rounded-base border-2 border-border bg-background px-2.5 py-1.5 text-xs"
                       >
                         <span className="truncate font-medium text-muted-foreground">
                           {video.sourceProjectSlug ?? video.originalName}
@@ -879,7 +908,7 @@ export function BatchComposerClient({
                     {ineligibleEntries.map(({ video, deniedPlatforms }) => (
                       <li
                         key={video.id}
-                        className="flex items-center justify-between gap-2 rounded-base border-2 border-border bg-muted/60 px-2.5 py-1.5 text-xs"
+                        className="flex items-center justify-between gap-2 rounded-base border-2 border-border bg-background px-2.5 py-1.5 text-xs"
                       >
                         <span className="truncate font-medium text-muted-foreground">
                           {video.sourceProjectSlug ?? video.originalName}
@@ -1206,11 +1235,19 @@ export function BatchComposerClient({
               const isLongForm = isLongFormDuration(video.durationMs);
               const isLandscape =
                 video.width != null && video.height != null && video.width > video.height;
+              const thumbVariants: ThumbnailVariantOption[] = (
+                video.kit?.thumbnailVariants ?? []
+              ).filter((t): t is ThumbnailVariantOption => Boolean(t.path && t.path.trim()));
+              const findPairedThumb = (titleIdx: number) =>
+                titleIdx >= 0
+                  ? (thumbVariants.find((tv) => tv.titleIndex === titleIdx) ??
+                      thumbVariants[titleIdx])?.path
+                  : undefined;
               const thumbPath = isLandscape
-                ? video.thumbnail16x9Path || video.thumbnail9x16Path
-                : video.thumbnail9x16Path || video.thumbnail16x9Path;
+                ? d.selectedThumbnailPath || video.thumbnail16x9Path || video.thumbnail9x16Path
+                : video.thumbnail9x16Path || d.selectedThumbnailPath || video.thumbnail16x9Path;
               const isLandscapeThumb =
-                isLandscape || (!video.thumbnail9x16Path && Boolean(video.thumbnail16x9Path));
+                isLandscape || (!video.thumbnail9x16Path && Boolean(thumbPath));
               const hasConnectedTikTok = accounts.some((a) => a.platform === "TIKTOK");
               const issues = pendingPlatforms.flatMap((platform) => {
                 const { title, caption } = resolvePlatformDraftCopy(d, video.kit, platform);
@@ -1385,7 +1422,13 @@ export function BatchComposerClient({
                             <Select
                               value={d.youtubeTitle}
                               onValueChange={(val) => {
-                                if (val) updateDraft(video.id, { youtubeTitle: val });
+                                if (!val) return;
+                                const idx = video.kit?.titleVariants.indexOf(val) ?? -1;
+                                const pairedThumb = findPairedThumb(idx);
+                                updateDraft(video.id, {
+                                  youtubeTitle: val,
+                                  ...(pairedThumb ? { selectedThumbnailPath: pairedThumb } : {}),
+                                });
                               }}
                             >
                               <SelectTrigger
@@ -1430,6 +1473,24 @@ export function BatchComposerClient({
                           />
                         </div>
                       </div>
+
+                      {thumbVariants.length > 1 && (
+                        <div className="space-y-1.5">
+                          <Label className="text-xs font-bold">
+                            Thumbnail to upload (Bet A / B / C)
+                          </Label>
+                          <ThumbnailVariantPicker
+                            variants={thumbVariants}
+                            selectedPath={d.selectedThumbnailPath}
+                            onSelect={(nextPath) =>
+                              updateDraft(video.id, {
+                                selectedThumbnailPath: nextPath,
+                                youtubeUploadThumbnail: true,
+                              })
+                            }
+                          />
+                        </div>
+                      )}
 
                       <div className="space-y-1.5">
                         <Label htmlFor={`yt-desc-${video.id}`} className="text-xs font-bold">
@@ -1483,7 +1544,13 @@ export function BatchComposerClient({
                             <Select
                               value={d.facebookTitle}
                               onValueChange={(val) => {
-                                if (val) updateDraft(video.id, { facebookTitle: val });
+                                if (!val) return;
+                                const idx = video.kit?.titleVariants.indexOf(val) ?? -1;
+                                const pairedThumb = findPairedThumb(idx);
+                                updateDraft(video.id, {
+                                  facebookTitle: val,
+                                  ...(pairedThumb ? { selectedThumbnailPath: pairedThumb } : {}),
+                                });
                               }}
                             >
                               <SelectTrigger
@@ -1528,6 +1595,21 @@ export function BatchComposerClient({
                           />
                         </div>
                       </div>
+
+                      {thumbVariants.length > 1 && d.facebookPostMode === "VIDEO" && (
+                        <div className="space-y-1.5">
+                          <Label className="text-xs font-bold">
+                            Page Video cover thumbnail (Bet A / B / C)
+                          </Label>
+                          <ThumbnailVariantPicker
+                            variants={thumbVariants}
+                            selectedPath={d.selectedThumbnailPath}
+                            onSelect={(nextPath) =>
+                              updateDraft(video.id, { selectedThumbnailPath: nextPath })
+                            }
+                          />
+                        </div>
+                      )}
 
                       <div className="space-y-1.5">
                         <div className="flex items-baseline justify-between">
@@ -1738,10 +1820,10 @@ export function BatchComposerClient({
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="DIRECT_POST">
-                                Direct Post (video.publish — posts with caption)
+                                Direct Post (video.publish: posts with caption)
                               </SelectItem>
                               <SelectItem value="INBOX_DRAFT">
-                                Inbox Drafts (video.upload — finish in TikTok app)
+                                Inbox Drafts (video.upload: finish in TikTok app)
                               </SelectItem>
                             </SelectContent>
                           </Select>
@@ -1773,7 +1855,7 @@ export function BatchComposerClient({
                           }
                         />
                         <p className="text-[11px] text-muted-foreground">
-                          Lead with your primary search keyword in the first ~100–150 chars. Uploaded to TikTok Inbox Drafts when OAuth is connected (paste caption in TikTok app), or ready for 1-click copy in Assisted Mode.
+                          Lead with your primary search keyword in the first ~100 to 150 chars. Uploaded to TikTok Inbox Drafts when OAuth is connected (paste caption in TikTok app), or ready for 1-click copy in Assisted Mode.
                         </p>
                       </div>
                     </TabsContent>
@@ -1836,7 +1918,7 @@ export function BatchComposerClient({
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="REELS">
-                                Facebook Reels API (strict 3–90s)
+                                Facebook Reels API (strict 3 to 90s)
                               </SelectItem>
                               <SelectItem value="VIDEO">
                                 Page Video Fallback (&gt; 90s supported)

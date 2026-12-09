@@ -4,6 +4,10 @@ import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { Pencil, RefreshCw, RotateCcw } from "lucide-react";
+import {
+  ThumbnailVariantPicker,
+  type ThumbnailVariantOption,
+} from "@/components/thumbnail-variant-picker";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -16,6 +20,13 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { MetadataDiffBlocks } from "./metadata-diff-blocks";
 import {
@@ -30,6 +41,7 @@ export function RemoteMetadataButton({
   initialTitle,
   initialCaption,
   initialTags = [],
+  initialThumbnailPath = null,
   kitDraft = null,
   autoLoadKitDraft = false,
   hasLocalThumbnail = false,
@@ -42,6 +54,7 @@ export function RemoteMetadataButton({
   initialTitle: string | null;
   initialCaption: string;
   initialTags?: string[];
+  initialThumbnailPath?: string | null;
   kitDraft?: KitMetadataDraft | null;
   autoLoadKitDraft?: boolean;
   hasLocalThumbnail?: boolean;
@@ -51,6 +64,7 @@ export function RemoteMetadataButton({
     title: string | null;
     caption: string;
     tags?: string[];
+    thumbnailPath?: string;
     changelogEntry?: MetadataChangelogEntry;
   }) => void;
 }) {
@@ -60,10 +74,37 @@ export function RemoteMetadataButton({
   const [caption, setCaption] = useState(initialCaption);
   const [tagsText, setTagsText] = useState(initialTags.join(", "));
   const [reuploadThumbnail, setReuploadThumbnail] = useState(false);
+  const [selectedThumbPath, setSelectedThumbPath] = useState(
+    initialThumbnailPath || kitDraft?.thumbnailVariants?.[0]?.path || ""
+  );
   const [saving, setSaving] = useState(false);
 
   const isYouTube = platform === "YOUTUBE";
   const maxTitleLen = isYouTube ? 100 : 255;
+  const thumbVariants = useMemo<ThumbnailVariantOption[]>(
+    () =>
+      (kitDraft?.thumbnailVariants ?? []).filter(
+        (t): t is ThumbnailVariantOption => Boolean(t.path && t.path.trim())
+      ),
+    [kitDraft]
+  );
+
+  function findPairedThumbForTitle(titleText: string): string | null {
+    if (!kitDraft || thumbVariants.length === 0) return null;
+    const idx = kitDraft.titleVariants.indexOf(titleText.trim());
+    if (idx < 0) return null;
+    return (thumbVariants.find((tv) => tv.titleIndex === idx) ?? thumbVariants[idx])?.path ?? null;
+  }
+
+  function resolveInitialThumb(nextTitle: string): string {
+    if (
+      initialThumbnailPath &&
+      thumbVariants.some((tv) => tv.path === initialThumbnailPath)
+    ) {
+      return initialThumbnailPath;
+    }
+    return findPairedThumbForTitle(nextTitle) ?? thumbVariants[0]?.path ?? "";
+  }
 
   const parsedTags = useMemo(
     () =>
@@ -98,8 +139,8 @@ export function RemoteMetadataButton({
   const effectiveSource: "manual" | "kit_sync" = useMemo(() => {
     if (!kitDraft) return "manual";
     const diffFromKit = computeMetadataDiff(
-      kitDraft,
       { title, caption, tags: parsedTags },
+      kitDraft,
       platform
     );
     return diffFromKit.hasChanges ? "manual" : "kit_sync";
@@ -107,7 +148,7 @@ export function RemoteMetadataButton({
 
   function loadKitDraft() {
     if (!kitDraft) return;
-    setTitle(kitDraft.title);
+    setTitle(kitDiff ? kitDiff.title.after : kitDraft.title);
     setCaption(kitDraft.caption);
     if (isYouTube) {
       setTagsText(kitDraft.tags.join(", "));
@@ -121,16 +162,21 @@ export function RemoteMetadataButton({
   }
 
   function handleOpen() {
+    const nextTitle =
+      autoLoadKitDraft && kitDraft && kitDiff?.hasChanges
+        ? kitDiff.title.after || kitDraft.title
+        : (initialTitle ?? "");
     if (autoLoadKitDraft && kitDraft && kitDiff?.hasChanges) {
-      setTitle(kitDraft.title);
+      setTitle(nextTitle);
       setCaption(kitDraft.caption);
       setTagsText(isYouTube ? kitDraft.tags.join(", ") : "");
     } else {
-      setTitle(initialTitle ?? "");
+      setTitle(nextTitle);
       setCaption(initialCaption);
       setTagsText(initialTags.join(", "));
     }
     setReuploadThumbnail(false);
+    setSelectedThumbPath(resolveInitialThumb(nextTitle));
     setOpen(true);
   }
 
@@ -163,12 +209,21 @@ export function RemoteMetadataButton({
           title: cleanTitle || null,
           caption: cleanCaption,
           source: effectiveSource,
-          ...(isYouTube ? { tags: parsedTags, reuploadThumbnail } : {}),
+          ...(isYouTube
+            ? {
+                tags: parsedTags,
+                reuploadThumbnail,
+                ...(reuploadThumbnail && selectedThumbPath
+                  ? { thumbnailPath: selectedThumbPath }
+                  : {}),
+              }
+            : {}),
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
         message?: string;
         error?: string;
+        thumbnailUploaded?: boolean;
         changelogEntry?: MetadataChangelogEntry;
       };
       if (!res.ok) {
@@ -180,6 +235,9 @@ export function RemoteMetadataButton({
         title: cleanTitle || null,
         caption: cleanCaption,
         ...(isYouTube ? { tags: parsedTags } : {}),
+        ...(isYouTube && data.thumbnailUploaded && selectedThumbPath
+          ? { thumbnailPath: selectedThumbPath }
+          : {}),
         changelogEntry: data.changelogEntry,
       });
       setOpen(false);
@@ -267,6 +325,43 @@ export function RemoteMetadataButton({
             )}
 
             <div className="space-y-3">
+              {kitDraft && kitDraft.titleVariants.length > 0 && (
+                <div className="min-w-0 space-y-1.5">
+                  <Label htmlFor={`rm-variant-${jobId}`} className="text-xs font-bold">
+                    {isYouTube ? "YouTube" : "Facebook"} title variant (from metadata.md)
+                  </Label>
+                  <Select
+                    value={
+                      kitDraft.titleVariants.find((v) => v === title.trim()) ?? ""
+                    }
+                    onValueChange={(val) => {
+                      if (!val) return;
+                      setTitle(val);
+                      const paired = findPairedThumbForTitle(val);
+                      if (paired) {
+                        setSelectedThumbPath(paired);
+                      }
+                    }}
+                  >
+                    <SelectTrigger
+                      id={`rm-variant-${jobId}`}
+                      className="w-full min-w-0 bg-secondary-background text-foreground text-xs"
+                    >
+                      <SelectValue
+                        placeholder={`Choose ${isYouTube ? "YouTube" : "Facebook"} title variant`}
+                      />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {kitDraft.titleVariants.map((variant, i) => (
+                        <SelectItem key={i} value={variant}>
+                          Variant {i + 1}: {variant}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <div className="flex items-baseline justify-between">
                   <Label htmlFor={`rm-title-${jobId}`} className="text-xs font-bold">
@@ -328,13 +423,25 @@ export function RemoteMetadataButton({
               )}
 
               {isYouTube && hasLocalThumbnail && (
-                <label className="flex cursor-pointer items-center gap-2 rounded-base border-2 border-border bg-background px-3 py-2 text-xs font-bold text-foreground">
-                  <Checkbox
-                    checked={reuploadThumbnail}
-                    onCheckedChange={(v) => setReuploadThumbnail(Boolean(v))}
+                <div className="space-y-2">
+                  <label className="flex cursor-pointer items-center gap-2 rounded-base border-2 border-border bg-background px-3 py-2 text-xs font-bold text-foreground">
+                    <Checkbox
+                      checked={reuploadThumbnail}
+                      onCheckedChange={(v) => setReuploadThumbnail(Boolean(v))}
+                    />
+                    <span>Re-upload custom thumbnail from local kit</span>
+                  </label>
+
+                  <ThumbnailVariantPicker
+                    variants={thumbVariants}
+                    selectedPath={selectedThumbPath}
+                    active={reuploadThumbnail}
+                    onSelect={(nextPath) => {
+                      setSelectedThumbPath(nextPath);
+                      setReuploadThumbnail(true);
+                    }}
                   />
-                  <span>Re-upload custom thumbnail from local kit</span>
-                </label>
+                </div>
               )}
             </div>
 
