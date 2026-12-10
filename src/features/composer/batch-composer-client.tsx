@@ -59,6 +59,7 @@ import {
   findNextOpenStartWib,
   type OccupiedScheduleSlot,
   resolvePresetStartWib,
+  resolveTodayStartWib,
   SCHEDULE_PRESETS,
   type SchedulePreset,
   type SlotCollision,
@@ -325,6 +326,7 @@ export function BatchComposerClient({
   );
   const [fallbackUtc] = useState<Date>(() => new Date(Date.now() + 24 * 60 * 60 * 1000));
   const [intervalMinutes, setIntervalMinutes] = useState<number>(1440);
+  const [lastScheduledInterval, setLastScheduledInterval] = useState<number>(1440);
   const [cadenceDays, setCadenceDays] = useState<number[] | null>(null);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -605,6 +607,7 @@ export function BatchComposerClient({
     setScheduleMode("scheduled");
     setStartWib(resolvePresetStartWib(preset));
     setIntervalMinutes(preset.intervalMinutes);
+    setLastScheduledInterval(preset.intervalMinutes);
     setCadenceDays(preset.cadenceDays);
     setActivePresetId(preset.id);
     toast.success(`Applied preset: ${preset.label}.`);
@@ -1346,7 +1349,7 @@ export function BatchComposerClient({
                 )}
                 <span>
                   {scheduleMode === "now"
-                    ? "Publish now"
+                    ? `Publish now · ${INTERVAL_LABELS[String(intervalMinutes)] ?? ""}`
                     : `${cadenceDays ? "Wed/Sat" : (INTERVAL_LABELS[String(intervalMinutes)] ?? "")} · ${totalJobCount} jobs`}
                 </span>
               </span>
@@ -1385,7 +1388,13 @@ export function BatchComposerClient({
                   role="radio"
                   aria-checked={scheduleMode === "now"}
                   onClick={() => {
+                    if (scheduleMode !== "now") {
+                      setLastScheduledInterval(intervalMinutes);
+                      setIntervalMinutes(10);
+                    }
                     setNowAnchorUtc(new Date());
+                    setCadenceDays(null);
+                    setActivePresetId(null);
                     setScheduleMode("now");
                   }}
                   className={
@@ -1400,7 +1409,12 @@ export function BatchComposerClient({
                   type="button"
                   role="radio"
                   aria-checked={scheduleMode === "scheduled"}
-                  onClick={() => setScheduleMode("scheduled")}
+                  onClick={() => {
+                    if (scheduleMode !== "scheduled") {
+                      setIntervalMinutes(lastScheduledInterval);
+                    }
+                    setScheduleMode("scheduled");
+                  }}
                   className={
                     scheduleMode === "scheduled"
                       ? "h-8 rounded-base border-2 border-border bg-main text-xs font-bold text-main-foreground cursor-pointer"
@@ -1413,9 +1427,21 @@ export function BatchComposerClient({
 
               {scheduleMode === "scheduled" ? (
                 <div className="space-y-1.5">
-                  <Label htmlFor="start-wib" className="text-xs font-bold">
-                    First publish slot (WIB)
-                  </Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="start-wib" className="text-xs font-bold">
+                      First publish slot (WIB)
+                    </Label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStartWib(resolveTodayStartWib(startWib));
+                        setActivePresetId(null);
+                      }}
+                      className="inline-flex h-6 cursor-pointer items-center rounded-base border border-border bg-secondary-background px-2 text-[11px] font-bold text-foreground hover:bg-main hover:text-main-foreground"
+                    >
+                      Today
+                    </button>
+                  </div>
                   <Input
                     id="start-wib"
                     type="datetime-local"
@@ -1442,7 +1468,11 @@ export function BatchComposerClient({
                   value={String(intervalMinutes)}
                   onValueChange={(val) => {
                     if (val !== null) {
-                      setIntervalMinutes(Number(val));
+                      const next = Number(val);
+                      setIntervalMinutes(next);
+                      if (scheduleMode === "scheduled") {
+                        setLastScheduledInterval(next);
+                      }
                       setCadenceDays(null);
                       setActivePresetId(null);
                     }

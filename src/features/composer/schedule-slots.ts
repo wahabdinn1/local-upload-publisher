@@ -97,6 +97,29 @@ export function resolvePresetStartWib(
   return addDaysJakartaLocal(`${todayKey}T${hhmm}`, 1);
 }
 
+export function resolveTodayStartWib(
+  currentStartWib: string,
+  now: Date = new Date()
+): string {
+  const todayKey = utcToJakartaLocalInput(now).slice(0, 10);
+  const timeMatch = /^\d{4}-\d{2}-\d{2}T(\d{2}:\d{2})/.exec(currentStartWib);
+  const timePart = timeMatch?.[1] ?? "18:30";
+  const candidate = `${todayKey}T${timePart}`;
+  const minAheadMs = now.getTime() + 10 * 60 * 1000;
+
+  try {
+    if (jakartaLocalInputToUtc(candidate).getTime() >= minAheadMs) {
+      return candidate;
+    }
+  } catch {
+    // fall through to now + 15m rounded
+  }
+
+  const targetMs = now.getTime() + 15 * 60 * 1000;
+  const roundedMs = Math.ceil(targetMs / (5 * 60 * 1000)) * (5 * 60 * 1000);
+  return utcToJakartaLocalInput(new Date(roundedMs));
+}
+
 export function computeBatchSlotDates(opts: {
   baseUtc: Date;
   count: number;

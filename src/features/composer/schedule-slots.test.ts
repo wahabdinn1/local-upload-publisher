@@ -6,6 +6,7 @@ import {
   detectSlotCollisions,
   findNextOpenStartWib,
   resolvePresetStartWib,
+  resolveTodayStartWib,
   SCHEDULE_PRESETS,
 } from "./schedule-slots";
 
@@ -64,4 +65,14 @@ test("detectSlotCollisions and findNextOpenStartWib flag same-platform overlaps 
     occupiedSlots: occupied,
   });
   assert.equal(shifted, "2026-12-11T18:30");
+});
+
+test("resolveTodayStartWib keeps today time when >=10m ahead and rounds up when already passed", () => {
+  // Morning 10:00 WIB with current input tomorrow 18:30 -> picks today 18:30
+  const morning = jakartaLocalInputToUtc("2026-12-10T10:00");
+  assert.equal(resolveTodayStartWib("2026-12-11T18:30", morning), "2026-12-10T18:30");
+
+  // Evening 18:24 WIB with 18:30 (<10m ahead) -> bumps to 18:40 WIB (+15m rounded to 5m)
+  const nearSlot = jakartaLocalInputToUtc("2026-12-10T18:24");
+  assert.equal(resolveTodayStartWib("2026-12-11T18:30", nearSlot), "2026-12-10T18:40");
 });
