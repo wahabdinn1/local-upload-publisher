@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 
 const RESET = "\x1b[0m";
@@ -9,43 +11,12 @@ const RED = "\x1b[31m";
 const children = [];
 let shuttingDown = false;
 
-function buildPnpmSpawnArgs(scriptName) {
-  const isWin = process.platform === "win32";
-  const npmExecPath = process.env.npm_execpath;
-  if (npmExecPath) {
-    const lower = npmExecPath.toLowerCase();
-    if (lower.endsWith(".cjs") || lower.endsWith(".mjs") || lower.endsWith(".js")) {
-      return {
-        command: process.execPath,
-        args: [npmExecPath, "run", scriptName],
-        shell: false,
-      };
-    }
-    if (isWin && (lower.endsWith(".cmd") || lower.endsWith(".bat"))) {
-      return {
-        command: process.env.ComSpec || "cmd.exe",
-        args: ["/d", "/c", npmExecPath, "run", scriptName],
-        shell: false,
-      };
-    }
-    return {
-      command: npmExecPath,
-      args: ["run", scriptName],
-      shell: false,
-    };
+function resolveLocalBinScript(relPath, label) {
+  const fullPath = path.resolve(process.cwd(), relPath);
+  if (!fs.existsSync(fullPath)) {
+    throw new Error(`Missing ${label} entrypoint at ${fullPath}. Run pnpm install first.`);
   }
-  if (isWin) {
-    return {
-      command: process.env.ComSpec || "cmd.exe",
-      args: ["/d", "/c", "pnpm", "run", scriptName],
-      shell: false,
-    };
-  }
-  return {
-    command: "pnpm",
-    args: ["run", scriptName],
-    shell: false,
-  };
+  return fullPath;
 }
 
 function prefixStream(stream, prefix, target) {
@@ -83,13 +54,12 @@ function shutdown(exitCode = 0) {
   }, 400);
 }
 
-function startService(name, color, scriptName) {
-  const spec = buildPnpmSpawnArgs(scriptName);
-  const child = spawn(spec.command, spec.args, {
+function startNodeService(name, color, args) {
+  const child = spawn(process.execPath, args, {
     cwd: process.cwd(),
     env: { ...process.env, FORCE_COLOR: "1" },
     stdio: ["ignore", "pipe", "pipe"],
-    shell: spec.shell,
+    shell: false,
     windowsHide: false,
   });
 
@@ -121,5 +91,8 @@ process.on("SIGINT", () => {
 });
 process.on("SIGTERM", () => shutdown(0));
 
-startService("web", CYAN, "dev");
-startService("worker", YELLOW, "worker:dev");
+const nextBin = resolveLocalBinScript("node_modules/next/dist/bin/next", "next");
+const tsxBin = resolveLocalBinScript("node_modules/tsx/dist/cli.mjs", "tsx");
+
+startNodeService("web", CYAN, [nextBin, "dev"]);
+startNodeService("worker", YELLOW, [tsxBin, "watch", "src/worker/main.ts"]);
