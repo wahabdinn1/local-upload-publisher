@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="340" viewBox="0 0 1200 340" role="img" aria-labelledby="title desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <title id="title">Hubz Publisher system map</title>
+  <desc id="desc">The local dashboard talks to a background worker; the worker publishes to YouTube, Meta and TikTok APIs, pulls schedule and status changes back, and stores encrypted tokens and metric snapshots in local SQLite.</desc>
+
+  <rect width="1200" height="340" rx="18" fill="#FFFFFF" stroke="#171717" stroke-width="3"/>
+
+  <!-- Dashboard -->
+  <rect x="53" y="115" width="252" height="110" rx="12" fill="#171717"/>
+  <rect x="48" y="110" width="252" height="110" rx="12" fill="#FFFFFF" stroke="#171717" stroke-width="3"/>
+  <text x="74" y="150" font-size="25" font-weight="800" fill="#171717">Dashboard</text>
+  <text x="74" y="182" font-size="19" fill="#57534E">Library · Compose · Queue</text>
+  <text x="74" y="208" font-size="19" fill="#57534E">Analytics · Calendar</text>
+
+  <!-- Worker -->
+  <rect x="435" y="115" width="264" height="110" rx="12" fill="#171717"/>
+  <rect x="430" y="110" width="264" height="110" rx="12" fill="#FACC00" stroke="#171717" stroke-width="3"/>
+  <text x="456" y="150" font-size="25" font-weight="800" fill="#171717">Worker</text>
+  <text x="456" y="166" font-size="19" fill="#171717">publish · reconcile · sync</text>
+  <text x="456" y="188" font-size="19" fill="#171717">30m light · Sunday sync</text>
+
+  <!-- Arrows dashboard <-> worker -->
+  <path d="M304 152 H414 M414 152 L405 146 M414 152 L405 158" stroke="#171717" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <text x="359" y="140" font-size="18" font-weight="700" fill="#57534E" text-anchor="middle">jobs</text>
+  <path d="M414 188 H304 M304 188 L313 182 M304 188 L313 194" stroke="#171717" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <text x="359" y="212" font-size="18" font-weight="700" fill="#57534E" text-anchor="middle">status</text>
+
+  <!-- Platforms -->
+  <g>
+    <rect x="831" y="35" width="321" height="64" rx="10" fill="#171717"/>
+    <rect x="826" y="30" width="321" height="64" rx="10" fill="#FFFFFF" stroke="#171717" stroke-width="3"/>
+    <rect x="826" y="30" width="18" height="64" rx="9" fill="#E11D48"/>
+    <text x="864" y="70" font-size="22" font-weight="800" fill="#171717">YouTube</text>
+    <text x="968" y="70" font-size="18" fill="#57534E">Data API + Analytics API</text>
+  </g>
+  <g>
+    <rect x="831" y="143" width="321" height="64" rx="10" fill="#171717"/>
+    <rect x="826" y="138" width="321" height="64" rx="10" fill="#FFFFFF" stroke="#171717" stroke-width="3"/>
+    <rect x="826" y="138" width="18" height="64" rx="9" fill="#2563EB"/>
+    <text x="864" y="178" font-size="22" font-weight="800" fill="#171717">Facebook · Instagram</text>
+    <text x="864" y="196" font-size="18" fill="#57534E">Meta Graph API v22</text>
+  </g>
+  <g>
+    <rect x="831" y="251" width="321" height="64" rx="10" fill="#171717"/>
+    <rect x="826" y="246" width="321" height="64" rx="10" fill="#FFFFFF" stroke="#171717" stroke-width="3"/>
+    <rect x="826" y="246" width="18" height="64" rx="9" fill="#0D9488"/>
+    <text x="864" y="286" font-size="22" font-weight="800" fill="#171717">TikTok</text>
+    <text x="952" y="286" font-size="18" fill="#57534E">Content Posting + Display API</text>
+  </g>
+
+  <!-- Worker -> platforms arrows -->
+  <path d="M698 140 H812 M812 140 L803 134 M812 140 L803 146" stroke="#171717" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <text x="755" y="128" font-size="18" font-weight="700" fill="#57534E" text-anchor="middle">publish</text>
+  <path d="M698 200 H812 M812 200 L803 194 M812 200 L803 206" stroke="#171717" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M826 282 H750 V228" stroke="#171717" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M750 228 L744 237 M750 228 L756 237" stroke="#171717" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <text x="688" y="256" font-size="18" font-weight="700" fill="#57534E" text-anchor="middle">metrics</text>
+
+  <!-- SQLite -->
+  <rect x="435" y="263" width="264" height="56" rx="10" fill="#171717"/>
+  <rect x="430" y="258" width="264" height="56" rx="10" fill="#FFFFFF" stroke="#171717" stroke-width="3"/>
+  <text x="562" y="293" font-size="19" font-weight="700" fill="#171717" text-anchor="middle">SQLite · encrypted tokens</text>
+  <path d="M562 224 V254 M562 254 L556 245 M562 254 L568 245" stroke="#171717" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M574 258 V224 M574 224 L568 233 M574 224 L580 233" stroke="#171717" stroke-width="3" fill="none" stroke-linecap="round"/>
+</svg>
