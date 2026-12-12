@@ -878,7 +878,7 @@ export function AnalyticsClient({
                 <div className="tabular-num font-heading text-4xl font-bold leading-none text-foreground">
                   {card.value}
                 </div>
-                <p className="truncate text-xs text-muted-foreground">{card.detail}</p>
+                <p className="leading-snug text-xs text-muted-foreground">{card.detail}</p>
               </div>
               <KpiSparkline
                 values={card.spark}

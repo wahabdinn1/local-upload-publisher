@@ -229,10 +229,14 @@ export function VideoAnalyticsDetailClient({
       if (!list.includes(tag)) list.push(tag);
       byShortDate.set(shortDate, list);
     }
-    return Array.from(byShortDate.entries()).map(([shortDate, tags]) => ({
-      shortDate,
-      label: tags.length > 1 ? `${tags[0]} +${tags.length - 1}` : tags[0],
-    }));
+    return Array.from(byShortDate.entries()).map(([shortDate, tags]) => {
+      const rawLabel = tags.length > 1 ? `${tags[0]} +${tags.length - 1}` : tags[0];
+      return {
+        shortDate,
+        // Chart labels get one short line; full variant names stay in the event list below.
+        label: rawLabel.length > 28 ? `${rawLabel.slice(0, 27)}…` : rawLabel,
+      };
+    });
   }, [experimentEvents, groupedTrend, granularity]);
 
   async function handleSyncMetrics() {
@@ -745,22 +749,31 @@ export function VideoAnalyticsDetailClient({
                     stackId="a"
                   />
                   <ChartLegend content={<ChartLegendContent />} />
-                  {experimentMarkers.map((marker) => (
-                    <ReferenceLine
-                      key={marker.shortDate}
-                      x={marker.shortDate}
-                      stroke="var(--foreground)"
-                      strokeWidth={2}
-                      strokeDasharray="4 3"
-                      label={{
-                        value: marker.label,
-                        position: "insideTopRight",
-                        fill: "var(--foreground)",
-                        fontSize: 10,
-                        fontWeight: 700,
-                      }}
-                    />
-                  ))}
+                  {experimentMarkers.map((marker) => {
+                    const isLastMarker =
+                      marker.shortDate ===
+                      trendChartData[trendChartData.length - 1]?.shortDate;
+                    return (
+                      <ReferenceLine
+                        key={marker.shortDate}
+                        x={marker.shortDate}
+                        stroke="var(--foreground)"
+                        strokeWidth={2}
+                        strokeDasharray="4 3"
+                        label={{
+                          value: marker.label,
+                          // Edge-aware placement: first/middle markers label to the
+                          // right of the line so text never spills over Y-axis ticks.
+                          position: isLastMarker ? "insideTopRight" : "insideTopLeft",
+                          dx: isLastMarker ? 0 : 6,
+                          dy: 6,
+                          fill: "var(--foreground)",
+                          fontSize: 10,
+                          fontWeight: 700,
+                        }}
+                      />
+                    );
+                  })}
                 </AreaChart>
               </ChartContainer>
 
