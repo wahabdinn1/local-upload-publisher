@@ -26,7 +26,8 @@ export default async function DashboardLayout({
       prisma.publishJob
         .count({
           where: {
-            status: { notIn: ["PUBLISHED", "CANCELLED"] },
+            // Queue badge = upcoming/attention work only; FAILED lives in History.
+            status: { in: ["SCHEDULED", "PLATFORM_SCHEDULED", "READY", "ACTION_REQUIRED"] },
           },
         })
         .catch(() => 0),

@@ -848,8 +848,8 @@ export function VideoAnalyticsDetailClient({
                     <div
                       className={
                         ev.viewsAfterDelta >= 0
-                          ? "pill-success inline-block rounded-base px-2 py-0.5 font-mono text-[11px] font-bold tabular-num"
-                          : "pill-error inline-block rounded-base px-2 py-0.5 font-mono text-[11px] font-bold tabular-num"
+                          ? "pill-success inline-block rounded-base px-2 py-0.5 font-sans text-[11px] font-bold tabular-num"
+                          : "pill-error inline-block rounded-base px-2 py-0.5 font-sans text-[11px] font-bold tabular-num"
                       }
                     >
                       {ev.viewsAfterDelta >= 0 ? "+" : ""}
@@ -982,6 +982,40 @@ export function VideoAnalyticsDetailClient({
                               {engRate.toFixed(1)}%
                             </dd>
                           </div>
+                          {latest && latest.impressions != null && (
+                            <div>
+                              <dt className="text-muted-foreground">Impressions</dt>
+                              <dd className="font-mono font-bold text-foreground">
+                                {formatCompactNumber(latest.impressions)}
+                              </dd>
+                            </div>
+                          )}
+                          {latest && latest.ctr != null && (
+                            <div>
+                              <dt className="text-muted-foreground">CTR</dt>
+                              <dd className="font-mono font-bold text-foreground">
+                                {latest.ctr.toFixed(2)}%
+                              </dd>
+                            </div>
+                          )}
+                          {latest && latest.avgViewPercentage != null && (
+                            <div>
+                              <dt className="text-muted-foreground">Avg view</dt>
+                              <dd className="font-mono font-bold text-foreground">
+                                {latest.avgViewPercentage.toFixed(1)}%
+                              </dd>
+                            </div>
+                          )}
+                          {latest && latest.avgViewDurationSec != null && (
+                            <div>
+                              <dt className="text-muted-foreground">Avg duration</dt>
+                              <dd className="font-mono font-bold text-foreground">
+                                {`${Math.floor(latest.avgViewDurationSec / 60)}:${String(
+                                  Math.floor(latest.avgViewDurationSec % 60)
+                                ).padStart(2, "0")}`}
+                              </dd>
+                            </div>
+                          )}
                           {latest && (latest.shares > 0 || latest.saves > 0) && (
                             <>
                               <div>
@@ -1000,6 +1034,13 @@ export function VideoAnalyticsDetailClient({
                           )}
                         </dl>
                       )}
+                      {job.platform === "YOUTUBE" &&
+                        (!latest || latest.avgViewPercentage == null) && (
+                          <div className="text-xs text-muted-foreground">
+                            Extended retention metrics (avg view %) appear after a successful
+                            Analytics sync — reconnect Google with the Analytics scope, then Sync.
+                          </div>
+                        )}
 
                       <div className="space-y-1.5 text-xs">
                         {job.title && (

@@ -13,8 +13,10 @@ import {
   parseFacebookVideoMetrics,
   parseInstagramMediaMetrics,
   parseTikTokVideoMetrics,
+  parseYouTubeAnalyticsReport,
   parseYouTubeVideoStatistics,
   toJakartaDateKey,
+  type YouTubeAnalyticsMetrics,
 } from "./metrics";
 
 export async function loadPublishedAnalyticsJobs(): Promise<AnalyticsJobInput[]> {
@@ -25,7 +27,8 @@ export async function loadPublishedAnalyticsJobs(): Promise<AnalyticsJobInput[]>
       platform: { in: ["YOUTUBE", "FACEBOOK", "INSTAGRAM", "TIKTOK"] },
     },
     orderBy: { scheduledAtUtc: "desc" },
-    take: 500,
+    // shortcut: 5000-row cap, paginate when published jobs exceed it
+    take: 5000,
     include: {
       video: {
         select: {
@@ -44,6 +47,12 @@ export async function loadPublishedAnalyticsJobs(): Promise<AnalyticsJobInput[]>
       },
     },
   });
+
+  if (publishedJobs.length >= 5000) {
+    console.warn(
+      "[analytics] Published job loader hit the 5000-row cap; dashboard totals may be truncated."
+    );
+  }
 
   return publishedJobs.map((job) => ({
     jobId: job.id,
@@ -68,6 +77,11 @@ export async function loadPublishedAnalyticsJobs(): Promise<AnalyticsJobInput[]>
       shares: snap.shares,
       saves: snap.saves,
       reach: snap.reach,
+      impressions: snap.impressions ?? null,
+      ctr: snap.ctr ?? null,
+      avgViewDurationSec: snap.avgViewDurationSec ?? null,
+      avgViewPercentage: snap.avgViewPercentage ?? null,
+      estimatedMinutesWatched: snap.estimatedMinutesWatched ?? null,
     })),
   }));
 }
@@ -83,6 +97,8 @@ export type AnalyticsSyncResult = {
   failedJobs: number;
   byPlatform: Record<AnalyticsPlatform, number>;
   instagramInsightsLimited: boolean;
+  /** True when at least one YouTube Analytics extended-metrics batch succeeded. */
+  extendedSynced: boolean;
   syncedAt: string;
   errors: string[];
 };
@@ -90,6 +106,8 @@ export type AnalyticsSyncResult = {
 async function upsertSnapshot(jobId: string, dateKey: string, metrics: MetricValues, now: Date) {
   await prisma.postMetricSnapshot.upsert({
     where: { jobId_dateKey: { jobId, dateKey } },
+    // Extended fields: undefined (not null) so light syncs without Analytics
+    // data never wipe values written by the weekly extended sync.
     create: {
       jobId,
       dateKey,
@@ -99,6 +117,11 @@ async function upsertSnapshot(jobId: string, dateKey: string, metrics: MetricVal
       shares: metrics.shares,
       saves: metrics.saves,
       reach: metrics.reach,
+      impressions: metrics.impressions ?? undefined,
+      ctr: metrics.ctr ?? undefined,
+      avgViewDurationSec: metrics.avgViewDurationSec ?? undefined,
+      avgViewPercentage: metrics.avgViewPercentage ?? undefined,
+      estimatedMinutesWatched: metrics.estimatedMinutesWatched ?? undefined,
       syncedAt: now,
     },
     update: {
@@ -108,6 +131,11 @@ async function upsertSnapshot(jobId: string, dateKey: string, metrics: MetricVal
       shares: metrics.shares,
       saves: metrics.saves,
       reach: metrics.reach,
+      impressions: metrics.impressions ?? undefined,
+      ctr: metrics.ctr ?? undefined,
+      avgViewDurationSec: metrics.avgViewDurationSec ?? undefined,
+      avgViewPercentage: metrics.avgViewPercentage ?? undefined,
+      estimatedMinutesWatched: metrics.estimatedMinutesWatched ?? undefined,
       syncedAt: now,
     },
   });
@@ -132,8 +160,15 @@ function isMetaPermissionError(
 export async function syncAllPublishedMetrics(opts?: {
   now?: Date;
   videoId?: string;
+  /**
+   * When true, also fetch YouTube Analytics extended metrics (retention).
+   * The worker's frequent light syncs pass false; the weekly Sunday job
+   * (and manual UI syncs) pass true.
+   */
+  extended?: boolean;
 }): Promise<AnalyticsSyncResult> {
   const now = opts?.now ?? new Date();
+  const extended = opts?.extended ?? false;
   const dateKey = toJakartaDateKey(now);
   const graphVersion = getEnv().META_GRAPH_API_VERSION;
 
@@ -151,6 +186,7 @@ export async function syncAllPublishedMetrics(opts?: {
       remotePostId: true,
       publishedUrl: true,
       caption: true,
+      scheduledAtUtc: true,
       updatedAt: true,
     },
   });
@@ -160,6 +196,7 @@ export async function syncAllPublishedMetrics(opts?: {
     failedJobs: 0,
     byPlatform: { YOUTUBE: 0, FACEBOOK: 0, INSTAGRAM: 0, TIKTOK: 0 },
     instagramInsightsLimited: false,
+    extendedSynced: false,
     syncedAt: now.toISOString(),
     errors: [],
   };
@@ -204,6 +241,60 @@ export async function syncAllPublishedMetrics(opts?: {
   for (const [accountId, accountJobs] of ytByAccount.entries()) {
     try {
       const { accessToken } = await getValidGoogleAccessToken(accountId);
+
+      // Extended metrics via YouTube Analytics API (best-effort: requires
+      // yt-analytics.readonly scope). Per-video reports MUST use
+      // filters=video==... (unfiltered dimensions=video queries return HTTP
+      // 400 "query is not supported"). Impressions/CTR identifiers are not
+      // exposed by this endpoint (verified live), so those fields stay null;
+      // the supported retention metrics below are what Phase 6 needs.
+      const ytAnalytics = new Map<string, YouTubeAnalyticsMetrics>();
+      try {
+        if (!extended) {
+          // Light sync: extended Analytics metrics are fetched only by the weekly job.
+        } else {
+        const earliest = accountJobs.reduce(
+          (min, j) => (j.scheduledAtUtc < min ? j.scheduledAtUtc : min),
+          accountJobs[0]?.scheduledAtUtc ?? new Date()
+        );
+        const ytIds = accountJobs.map((j) => j.remotePostId!).filter(Boolean);
+        for (let i = 0; i < ytIds.length; i += 50) {
+          const batchIds = ytIds.slice(i, i + 50);
+          const analyticsParams = new URLSearchParams({
+            ids: "channel==MINE",
+            startDate: earliest.toISOString().slice(0, 10),
+            endDate: toJakartaDateKey(now),
+            dimensions: "video",
+            filters: `video==${batchIds.join(",")}`,
+            metrics: "views,averageViewDuration,averageViewPercentage,estimatedMinutesWatched",
+          });
+          const analyticsRes = await fetchWithTimeout(
+            `https://youtubeanalytics.googleapis.com/v2/reports?${analyticsParams.toString()}`,
+            { headers: { Authorization: `Bearer ${accessToken}` } }
+          );
+          if (analyticsRes.ok) {
+            const analyticsData = (await analyticsRes.json().catch(() => ({}))) as {
+              columnHeaders?: Array<{ name?: string }>;
+              rows?: unknown[][];
+            };
+            for (const [videoId, m] of parseYouTubeAnalyticsReport(analyticsData)) {
+              ytAnalytics.set(videoId, m);
+            }
+            result.extendedSynced = true;
+          } else {
+            const body = await analyticsRes.text().catch(() => "");
+            result.errors.push(
+              `YouTube Analytics metrics unavailable (HTTP ${analyticsRes.status}: ${body.slice(0, 180)}); statistics-only sync continued.`
+            );
+          }
+        }
+        }
+      } catch {
+        result.errors.push(
+          "YouTube Analytics metrics unavailable; statistics-only sync continued."
+        );
+      }
+
       for (let i = 0; i < accountJobs.length; i += 50) {
         const batch = accountJobs.slice(i, i + 50);
         const ids = batch.map((j) => j.remotePostId!).join(",");
@@ -235,7 +326,10 @@ export async function syncAllPublishedMetrics(opts?: {
             result.failedJobs += 1;
             continue;
           }
-          const metrics = parseYouTubeVideoStatistics(item.statistics);
+          const metrics = {
+            ...parseYouTubeVideoStatistics(item.statistics),
+            ...(ytAnalytics.get(job.remotePostId!) ?? {}),
+          };
           await upsertSnapshot(job.id, dateKey, metrics, now);
           result.syncedJobs += 1;
           result.byPlatform.YOUTUBE += 1;
@@ -252,11 +346,13 @@ export async function syncAllPublishedMetrics(opts?: {
   // 2. Facebook (node fields + best-effort video_insights)
   const fbJobs = jobs.filter((j) => j.platform === "FACEBOOK" && j.remotePostId);
   const fbTokenCache = new Map<string, string>();
-  for (const job of fbJobs) {
+  for (let fbi = 0; fbi < fbJobs.length; fbi += 5) {
+    await Promise.all(
+      fbJobs.slice(fbi, fbi + 5).map(async (job) => {
     const accId = job.accountId ?? fallbackByPlatform.get("FACEBOOK");
     if (!accId || !job.remotePostId) {
       result.failedJobs += 1;
-      continue;
+      return;
     }
     try {
       let token = fbTokenCache.get(accId);
@@ -284,7 +380,7 @@ export async function syncAllPublishedMetrics(opts?: {
         result.errors.push(
           `Facebook sync (${job.remotePostId}): ${nodeData.error?.message ?? `HTTP ${nodeRes.status}`}`
         );
-        continue;
+        return;
       }
 
       // Best-effort video_insights for higher-resolution views and unique reach
@@ -311,16 +407,20 @@ export async function syncAllPublishedMetrics(opts?: {
         `Facebook sync error: ${err instanceof Error ? err.message : String(err)}`
       );
     }
+      })
+    );
   }
 
   // 3. Instagram (like_count & comments_count + best-effort Graph API v22 views/reach/saved/shares)
   const igJobs = jobs.filter((j) => j.platform === "INSTAGRAM" && j.remotePostId);
   const igTokenCache = new Map<string, string>();
-  for (const job of igJobs) {
+  for (let igi = 0; igi < igJobs.length; igi += 5) {
+    await Promise.all(
+      igJobs.slice(igi, igi + 5).map(async (job) => {
     const accId = job.accountId ?? fallbackByPlatform.get("INSTAGRAM");
     if (!accId || !job.remotePostId) {
       result.failedJobs += 1;
-      continue;
+      return;
     }
     try {
       let token = igTokenCache.get(accId);
@@ -346,7 +446,7 @@ export async function syncAllPublishedMetrics(opts?: {
         result.errors.push(
           `Instagram sync (${job.remotePostId}): ${mediaData.error?.message ?? `HTTP ${mediaRes.status}`}`
         );
-        continue;
+        return;
       }
 
       // Graph API v22.0 universal views metric (plays & impressions deprecated for Reels)
@@ -384,6 +484,8 @@ export async function syncAllPublishedMetrics(opts?: {
         `Instagram sync error: ${err instanceof Error ? err.message : String(err)}`
       );
     }
+      })
+    );
   }
 
   // 4. TikTok (Display API v2 /v2/video/query/ + /v2/video/list/ when video.list scope is granted)

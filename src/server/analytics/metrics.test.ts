@@ -11,6 +11,8 @@ import {
   parseFacebookVideoMetrics,
   parseInstagramMediaMetrics,
   parseTikTokVideoMetrics,
+  classifyVelocity,
+  parseYouTubeAnalyticsReport,
   parseYouTubeVideoStatistics,
   resolveTrendBucketKey,
   sliceAnalyticsJobsForDateRange,
@@ -392,4 +394,44 @@ test("parseTikTokVideoMetrics and extractTikTokVideoId handle Display API v2 res
     "7399999999999999999"
   );
   assert.equal(extractTikTokVideoId("v_pub_file~v2-1.999", null), null);
+});
+
+test("parseYouTubeAnalyticsReport maps per-video retention metrics by header name", () => {
+  const parsed = parseYouTubeAnalyticsReport({
+    columnHeaders: [
+      { name: "video" },
+      { name: "views" },
+      { name: "averageViewDuration" },
+      { name: "averageViewPercentage" },
+      { name: "estimatedMinutesWatched" },
+    ],
+    rows: [
+      ["abc123", 1774, 45, 50.6, 893],
+      ["def456", 32, 28, 37.8, 20],
+    ],
+  });
+  assert.equal(parsed.size, 2);
+  assert.deepEqual(parsed.get("abc123"), {
+    impressions: null,
+    ctr: null,
+    avgViewDurationSec: 45,
+    avgViewPercentage: 50.6,
+    estimatedMinutesWatched: 893,
+  });
+  assert.equal(parsed.get("def456")?.avgViewPercentage, 37.8);
+});
+
+test("parseYouTubeAnalyticsReport returns empty map without a video dimension", () => {
+  const parsed = parseYouTubeAnalyticsReport({
+    columnHeaders: [{ name: "views" }],
+    rows: [[20862]],
+  });
+  assert.equal(parsed.size, 0);
+});
+
+test("classifyVelocity gates HIT on both velocity and absolute weekly delta", () => {
+  assert.equal(classifyVelocity(1.3, 9, 0.3), "FLAT");
+  assert.equal(classifyVelocity(58, 406, 0.3), "HIT");
+  assert.equal(classifyVelocity(0.1, 1, 0.3), "MISS");
+  assert.equal(classifyVelocity(5, 100, 0), "-");
 });

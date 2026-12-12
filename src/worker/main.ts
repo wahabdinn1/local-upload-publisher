@@ -4,7 +4,9 @@ import { resolveVideoMediaFilePath } from "../features/hubz-importer/scanner";
 import { getEnv } from "../lib/env";
 import { resolveSafeMediaPath } from "../lib/media/ffprobe";
 import { prisma } from "../lib/prisma";
+import { toJakartaDateKey } from "../server/analytics/metrics";
 import { syncAllPublishedMetrics } from "../server/analytics/sync";
+import { generateWeeklyReport } from "../server/analytics/weekly-report";
 import { runAutoImportScanIfEnabled } from "../server/automation/auto-import";
 import {
   postAutoCommentForJob,
@@ -114,27 +116,22 @@ async function saveUploadProgress(snapshot: UploadProgressSnapshot | null) {
       update: { value: JSON.stringify(snapshot) },
     })
     .catch(() => null);
+}
 
-  if (snapshot.bytesPerSec > 0) {
-    await prisma.appSetting
-      .upsert({
-        where: { key: LAST_UPLOAD_SPEED_SETTING_KEY },
-        create: {
-          key: LAST_UPLOAD_SPEED_SETTING_KEY,
-          value: JSON.stringify({
-            bytesPerSec: snapshot.bytesPerSec,
-            updatedAt: snapshot.updatedAt,
-          }),
-        },
-        update: {
-          value: JSON.stringify({
-            bytesPerSec: snapshot.bytesPerSec,
-            updatedAt: snapshot.updatedAt,
-          }),
-        },
-      })
-      .catch(() => null);
-  }
+async function saveLastUploadSpeed(bytesPerSec: number, updatedAt: string) {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return;
+  await prisma.appSetting
+    .upsert({
+      where: { key: LAST_UPLOAD_SPEED_SETTING_KEY },
+      create: {
+        key: LAST_UPLOAD_SPEED_SETTING_KEY,
+        value: JSON.stringify({ bytesPerSec, updatedAt }),
+      },
+      update: {
+        value: JSON.stringify({ bytesPerSec, updatedAt }),
+      },
+    })
+    .catch(() => null);
 }
 
 async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextDueJob>>>) {
@@ -178,6 +175,9 @@ async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextDu
     const effectiveThumb16x9Rel = selectedThumbRel ?? job.video.thumbnail16x9Path;
     const effectiveThumb9x16Rel = job.video.thumbnail9x16Path;
 
+    let lastMeasuredSpeed = 0;
+    let lastMeasuredSpeedAt = new Date().toISOString();
+
     const result = await adapter.publishOrSchedule({
       jobId: job.id,
       filePath: resolvedFilePath,
@@ -202,8 +202,18 @@ async function processJob(job: NonNullable<Awaited<ReturnType<typeof claimNextDu
       privacy: job.privacy as "PUBLIC" | "UNLISTED" | "PRIVATE",
       accountId: job.accountId,
       platformOptions,
-      onProgress: (snapshot) => saveUploadProgress(snapshot),
+      onProgress: (snapshot) => {
+        if (snapshot.bytesPerSec > 0) {
+          lastMeasuredSpeed = snapshot.bytesPerSec;
+          lastMeasuredSpeedAt = snapshot.updatedAt;
+        }
+        return saveUploadProgress(snapshot);
+      },
     });
+
+    if (lastMeasuredSpeed > 0) {
+      await saveLastUploadSpeed(lastMeasuredSpeed, lastMeasuredSpeedAt);
+    }
 
     await prisma.$transaction([
       prisma.publishJob.update({
@@ -359,9 +369,59 @@ async function main() {
         }
         if (nowMs - lastAnalyticsSyncAt >= ANALYTICS_SYNC_INTERVAL_MS) {
           lastAnalyticsSyncAt = nowMs;
-          await syncAllPublishedMetrics().catch((err) => {
+          // Keep heartbeat fresh during long syncs so health checks do not
+          // report the worker offline while it is actually working.
+          const syncHeartbeat = setInterval(() => {
+            void updateHeartbeat("SYNCING", null).catch(() => null);
+          }, 15000);
+          try {
+          // Light sync (every cycle): statistics only, cheap quota.
+          await syncAllPublishedMetrics({ extended: false }).catch((err) => {
             console.error("[worker] Analytics metrics sync error:", err);
           });
+          // Weekly extended sync + report: Sundays (Asia/Jakarta), with
+          // catch-up when the last extended sync is over 7 days old.
+          try {
+            const lastExt = await prisma.appSetting.findUnique({
+              where: { key: "analytics.lastExtendedAt" },
+            });
+            const lastExtMs = lastExt ? Date.parse(lastExt.value) : 0;
+            const jakartaWeekday = new Intl.DateTimeFormat("en-US", {
+              timeZone: "Asia/Jakarta",
+              weekday: "short",
+            }).format(new Date(nowMs));
+            const todayKey = toJakartaDateKey(new Date(nowMs));
+            const alreadyToday =
+              lastExtMs > 0 && toJakartaDateKey(new Date(lastExtMs)) === todayKey;
+            const stale = !lastExtMs || nowMs - lastExtMs > 7 * 86400000;
+            if (!alreadyToday && (jakartaWeekday === "Sun" || stale)) {
+              const ext = await syncAllPublishedMetrics({ extended: true });
+              if (ext.extendedSynced) {
+                await prisma.appSetting.upsert({
+                  where: { key: "analytics.lastExtendedAt" },
+                  create: {
+                    key: "analytics.lastExtendedAt",
+                    value: new Date(nowMs).toISOString(),
+                  },
+                  update: { value: new Date(nowMs).toISOString() },
+                });
+                const report = await generateWeeklyReport(new Date(nowMs));
+                if (report) {
+                  console.log(`[worker] Weekly analytics report written: ${report.filePath}`);
+                }
+              } else {
+                console.error(
+                  "[worker] Weekly extended sync did not confirm Analytics success; will retry on next cycle.",
+                  ext.errors.slice(0, 2)
+                );
+              }
+            }
+          } catch (err) {
+            console.error("[worker] Weekly extended analytics error:", err);
+          }
+          } finally {
+            clearInterval(syncHeartbeat);
+          }
         }
       }
     } catch (err) {

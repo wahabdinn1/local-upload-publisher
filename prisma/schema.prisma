@@ -103,6 +103,11 @@ model PostMetricSnapshot {
   shares    Int        @default(0)
   saves     Int        @default(0)
   reach     Int        @default(0)
+  impressions Int?
+  ctr Float?
+  avgViewDurationSec Float?
+  avgViewPercentage Float?
+  estimatedMinutesWatched Float?
   syncedAt  DateTime   @default(now())
 
   @@unique([jobId, dateKey])

@@ -603,6 +603,7 @@ export async function updateFacebookVideoMetadata(opts: {
 export async function syncFacebookScheduledJobs(): Promise<{
   checked: number;
   updatedToPublished: number;
+  updatedSchedule: number;
 }> {
   const scheduledJobs = await prisma.publishJob.findMany({
     where: {
@@ -620,12 +621,13 @@ export async function syncFacebookScheduledJobs(): Promise<{
   });
 
   if (scheduledJobs.length === 0) {
-    return { checked: 0, updatedToPublished: 0 };
+    return { checked: 0, updatedToPublished: 0, updatedSchedule: 0 };
   }
 
   const env = getEnv();
   let checked = 0;
   let updatedToPublished = 0;
+  let updatedSchedule = 0;
 
   for (const job of scheduledJobs) {
     if (!job.accountId || !job.remotePostId) continue;
@@ -634,7 +636,7 @@ export async function syncFacebookScheduledJobs(): Promise<{
       const url = new URL(
         `https://graph.facebook.com/${env.META_GRAPH_API_VERSION}/${job.remotePostId}`
       );
-      url.searchParams.set("fields", "published,created_time,status");
+      url.searchParams.set("fields", "published,created_time,status,scheduled_publish_time");
       url.searchParams.set("access_token", accessToken);
       const res = await fetchWithTimeout(url.toString());
       if (!res.ok) continue;
@@ -642,8 +644,29 @@ export async function syncFacebookScheduledJobs(): Promise<{
       const data = (await res.json().catch(() => ({}))) as {
         published?: boolean;
         created_time?: string;
+        // Graph returns this as an ISO string (not epoch seconds) for scheduled videos.
+        scheduled_publish_time?: number | string;
         status?: { video_status?: string };
       };
+      // Pull back schedule edits made in Meta Business Suite: the remote
+      // scheduled_publish_time wins over the compose-time value we stored.
+      const remoteScheduledMs =
+        typeof data.scheduled_publish_time === "string"
+          ? Date.parse(data.scheduled_publish_time)
+          : typeof data.scheduled_publish_time === "number"
+            ? data.scheduled_publish_time * 1000
+            : NaN;
+      if (
+        data.published !== true &&
+        Number.isFinite(remoteScheduledMs) &&
+        Math.abs(remoteScheduledMs - job.scheduledAtUtc.getTime()) > 1000
+      ) {
+        await prisma.publishJob.update({
+          where: { id: job.id },
+          data: { scheduledAtUtc: new Date(remoteScheduledMs) },
+        });
+        updatedSchedule += 1;
+      }
       if (data.published === true || data.status?.video_status === "ready") {
         // Only mark published if published flag is explicitly true or scheduled slot has passed
         if (data.published === true || job.scheduledAtUtc.getTime() <= Date.now()) {
@@ -654,12 +677,36 @@ export async function syncFacebookScheduledJobs(): Promise<{
           updatedToPublished += 1;
         }
       }
-    } catch {
-      // Ignore individual sync failures
+    } catch (err) {
+      console.error(`[facebook] Failed to reconcile scheduled job ${job.id}:`, err);
     }
   }
 
-  return { checked, updatedToPublished };
+  return { checked, updatedToPublished, updatedSchedule };
+}
+
+/**
+ * Moves an already-scheduled (unpublished) Facebook video to a new publish
+ * time via Graph API. Returns false when the platform rejects the update.
+ */
+export async function rescheduleFacebookScheduledVideo(opts: {
+  accountId: string;
+  remotePostId: string;
+  scheduledAtUtc: Date;
+}): Promise<boolean> {
+  const { accessToken } = await getValidMetaAccountToken(opts.accountId, "FACEBOOK");
+  const env = getEnv();
+  const url = new URL(
+    `https://graph.facebook.com/${env.META_GRAPH_API_VERSION}/${encodeURIComponent(opts.remotePostId)}`
+  );
+  url.searchParams.set("published", "false");
+  url.searchParams.set(
+    "scheduled_publish_time",
+    String(Math.floor(opts.scheduledAtUtc.getTime() / 1000))
+  );
+  url.searchParams.set("access_token", accessToken);
+  const res = await fetchWithTimeout(url.toString(), { method: "POST" });
+  return res.ok;
 }
 
 export const facebookAdapter: PlatformAdapter = {

@@ -5,6 +5,7 @@ import { requireApiAuth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { safeJsonParse } from "@/lib/utils";
 import { sanitizeYouTubeTags } from "@/lib/youtube-tags";
+import { rescheduleFacebookScheduledVideo } from "@/server/platforms/facebook";
 import type { Platform } from "@/server/platforms/types";
 import { resolveQueuedJobStatus, validateForPlatform } from "@/server/publishing/validation";
 
@@ -74,6 +75,53 @@ export async function PATCH(
       { error: "Cannot modify a job while it is actively uploading." },
       { status: 409 }
     );
+  }
+
+  // Platform-scheduled jobs live on the platform: a DB-only reschedule would
+  // be reverted within minutes by the reconcile pullback. YouTube time
+  // changes must happen in YouTube Studio (videos.update requires the
+  // restricted youtube.force-ssl scope); Facebook can be moved remotely.
+  const wantedSchedule = parsed.data.scheduledAtUtc
+    ? new Date(parsed.data.scheduledAtUtc)
+    : null;
+  const scheduleChanged =
+    wantedSchedule !== null &&
+    wantedSchedule.getTime() !== existing.scheduledAtUtc.getTime();
+  if (scheduleChanged && existing.status === "PLATFORM_SCHEDULED") {
+    if (existing.platform === "YOUTUBE") {
+      return NextResponse.json(
+        {
+          error:
+            "This video is scheduled on YouTube. Change its publish time in YouTube Studio — the queue pulls the new time back automatically within minutes.",
+        },
+        { status: 409 }
+      );
+    }
+    if (existing.platform === "FACEBOOK") {
+      if (!existing.remotePostId || !existing.accountId) {
+        return NextResponse.json(
+          {
+            error:
+              "This Facebook job has no remote video to reschedule. Change its publish time in Meta Business Suite.",
+          },
+          { status: 409 }
+        );
+      }
+      const moved = await rescheduleFacebookScheduledVideo({
+        accountId: existing.accountId,
+        remotePostId: existing.remotePostId,
+        scheduledAtUtc: wantedSchedule,
+      }).catch(() => false);
+      if (!moved) {
+        return NextResponse.json(
+          {
+            error:
+              "Failed to move the scheduled time on Facebook. Change it in Meta Business Suite, or try again.",
+          },
+          { status: 502 }
+        );
+      }
+    }
   }
 
   const effectiveScheduledAt = parsed.data.scheduledAtUtc

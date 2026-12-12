@@ -207,6 +207,7 @@ async function uploadFileViaNodeHttp(opts: {
         reject(abortedError);
       };
 
+      const startedAtMs = Date.now();
       const req = transport.request(
         targetUrl,
         {
@@ -248,7 +249,11 @@ async function uploadFileViaNodeHttp(opts: {
             }
 
             settled = true;
-            resolve(data);
+            const totalElapsedSec = Math.max(0.1, (Date.now() - startedAtMs) / 1000);
+            const endToEndSpeed = opts.remainingBytes / totalElapsedSec;
+            Promise.resolve(opts.onProgress?.(opts.totalBytes, endToEndSpeed))
+              .catch(() => null)
+              .finally(() => resolve(data));
           });
           res.on("error", fail);
         }
@@ -290,7 +295,6 @@ async function uploadFileViaNodeHttp(opts: {
 
       void (async () => {
         try {
-          const startedAtMs = Date.now();
           let cursor = opts.startOffset;
           let bytesSent = 0;
           let lastProgressAt = 0;

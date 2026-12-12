@@ -1,4 +1,15 @@
 "use client";
+import {
+  FORMAT_FILTER_LABELS,
+  PLATFORM_CHIP_META,
+  REEL_FILTER_TABS,
+  REEL_PAGE_SIZE_LABELS,
+  type FormatFilter,
+  type LibraryVideoItem,
+  type ReelFilter,
+  type ScanResult,
+} from "./library-shared";
+export type { LibraryVideoItem } from "./library-shared";
 
 import { useMemo, useRef, useState } from "react";
 import Link from "next/link";
@@ -53,61 +64,6 @@ import type { ScannedHubzProject } from "@/features/hubz-importer/scanner";
 import { formatBytes, formatDurationMs } from "@/lib/time";
 import { buildPaginationItems } from "@/server/analytics/metrics";
 
-export type LibraryVideoItem = {
-  id: string;
-  sourceProjectSlug: string | null;
-  season?: string | null;
-  originalName: string;
-  storagePath: string;
-  thumbnail9x16Path: string | null;
-  thumbnail16x9Path: string | null;
-  subtitlePath: string | null;
-  sizeBytes: number;
-  durationMs: number | null;
-  width: number | null;
-  height: number | null;
-  fps: number | null;
-  videoCodec: string | null;
-  audioCodec: string | null;
-  kit: ParsedHubzKit | null;
-  jobCount: number;
-  publishedPlatforms?: string[];
-  createdAt: string;
-};
-
-const PLATFORM_CHIP_META: Record<string, { short: string; cls: string }> = {
-  YOUTUBE: { short: "YT", cls: "brand-yt" },
-  FACEBOOK: { short: "FB", cls: "brand-fb" },
-  INSTAGRAM: { short: "IG", cls: "brand-ig" },
-  TIKTOK: { short: "TT", cls: "brand-tt" },
-};
-
-type ScanResult = {
-  rootPath: string;
-  exists: boolean;
-  projects: ScannedHubzProject[];
-};
-
-type ReelFilter = "ALL" | "UNSCHEDULED" | "SCHEDULED";
-type FormatFilter = "ALL" | "SHORT" | "LONG";
-
-const FORMAT_FILTER_LABELS: Record<FormatFilter, string> = {
-  ALL: "All formats",
-  SHORT: "Short-form (≤3m)",
-  LONG: "Long-form (>3m)",
-};
-
-const REEL_FILTER_TABS: Array<{ id: ReelFilter; label: string }> = [
-  { id: "ALL", label: "All" },
-  { id: "UNSCHEDULED", label: "Not scheduled" },
-  { id: "SCHEDULED", label: "Has jobs" },
-];
-
-const REEL_PAGE_SIZE_LABELS: Record<string, string> = {
-  "12": "12 / page",
-  "24": "24 / page",
-  "48": "48 / page",
-};
 
 export function LibraryClient({
   initialVideos,
@@ -881,7 +837,7 @@ export function LibraryClient({
             </p>
           </div>
         ) : (
-          <div className="grid gap-5 grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+          <div className="grid gap-5 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
             {pagedVideos.map((video) => {
               const selected = selectedVideoIds.includes(video.id);
               const durationSec = video.durationMs ? video.durationMs / 1000 : 0;
@@ -972,7 +928,7 @@ export function LibraryClient({
                       {isLongForm ? (
                         <div className="flex items-center justify-between rounded-base border-2 border-border bg-background px-2.5 py-1.5 text-xs">
                           <span className="font-bold text-foreground">Long-form video</span>
-                          <span className="tabular-num font-mono font-bold text-muted-foreground">
+                          <span className="tabular-num font-sans font-bold text-muted-foreground">
                             YT + FB Video
                           </span>
                         </div>

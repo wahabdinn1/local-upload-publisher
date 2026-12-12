@@ -662,6 +662,7 @@ export async function updateYouTubeVideoMetadata(opts: {
 export async function syncYouTubeScheduledJobs(): Promise<{
   checked: number;
   updatedToPublished: number;
+  updatedSchedule: number;
 }> {
   const now = new Date();
   const scheduledJobs = await prisma.publishJob.findMany({
@@ -678,7 +679,7 @@ export async function syncYouTubeScheduledJobs(): Promise<{
   });
 
   if (scheduledJobs.length === 0) {
-    return { checked: 0, updatedToPublished: 0 };
+    return { checked: 0, updatedToPublished: 0, updatedSchedule: 0 };
   }
 
   const fallbackAccount = await prisma.connectedAccount.findFirst({
@@ -698,6 +699,7 @@ export async function syncYouTubeScheduledJobs(): Promise<{
 
   let checked = 0;
   let updatedToPublished = 0;
+  let updatedSchedule = 0;
 
   for (const [accountId, jobs] of byAccount.entries()) {
     try {
@@ -709,7 +711,12 @@ export async function syncYouTubeScheduledJobs(): Promise<{
         const res = await fetchWithTimeout(url, {
           headers: { Authorization: `Bearer ${accessToken}` },
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          console.error(
+            `[youtube] Scheduled reconcile HTTP ${res.status} for batch of ${batch.length} video(s).`
+          );
+          continue;
+        }
 
         const data = (await res.json().catch(() => ({}))) as {
           items?: Array<{
@@ -728,6 +735,25 @@ export async function syncYouTubeScheduledJobs(): Promise<{
           checked += 1;
           const remoteItem = itemByVideoId.get(job.remotePostId!);
           if (!remoteItem?.status) continue;
+          // Pull back schedule edits made in YouTube Studio: when the remote
+          // publishAt differs from the compose-time value we stored, the
+          // remote time wins (queue must not keep showing compose data).
+          if (classifyYouTubeVideoRemoteStatus(remoteItem.status) !== "PUBLISHED") {
+            const remotePublishAtMs = remoteItem.status.publishAt
+              ? Date.parse(remoteItem.status.publishAt)
+              : NaN;
+            if (
+              Number.isFinite(remotePublishAtMs) &&
+              Math.abs(remotePublishAtMs - job.scheduledAtUtc.getTime()) > 1000
+            ) {
+              await prisma.publishJob.update({
+                where: { id: job.id },
+                data: { scheduledAtUtc: new Date(remotePublishAtMs) },
+              });
+              updatedSchedule += 1;
+            }
+            continue;
+          }
           if (classifyYouTubeVideoRemoteStatus(remoteItem.status) === "PUBLISHED") {
             const remotePublishedMs = remoteItem.snippet?.publishedAt
               ? Date.parse(remoteItem.snippet.publishedAt)
@@ -754,7 +780,7 @@ export async function syncYouTubeScheduledJobs(): Promise<{
     }
   }
 
-  return { checked, updatedToPublished };
+  return { checked, updatedToPublished, updatedSchedule };
 }
 
 async function checkExistingVideoStatus(

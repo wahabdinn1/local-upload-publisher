@@ -23,10 +23,15 @@ import type { PlatformAdapter, PublishInput, PublishResult } from "./types";
 
 const execFileAsync = promisify(execFile);
 
-// rupload.facebook.com/ig-api-upload enforces a strict ~30s per-request edge timeout.
-// Keeping direct binary uploads <= 4.2 MB gives ~2x safety margin even on 150-300 KB/s home links.
+// rupload.facebook.com/ig-api-upload enforces a strict ~30s per-request edge timeout
+// (upload + synchronous ingest combined). Cap adaptive direct uploads at 10 MB (~8s transfer)
+// and automatically step down to 3.8 MB if Meta returns ProcessingFailedError.
 const MAX_IG_RUPLOAD_DIRECT_BYTES = 4.2 * 1024 * 1024;
 const TARGET_IG_RUPLOAD_BYTES = 3.8 * 1024 * 1024;
+const MAX_IG_RUPLOAD_ADAPTIVE_BYTES = 10 * 1024 * 1024;
+// Keep tunnel HD derivatives <= ~25 MB so Meta's video_url crawler completes cleanly
+// even over ~0.5 MB/s (4 Mbps) home upload links while preserving full 1080x1920 resolution.
+const TARGET_IG_TUNNEL_HD_BYTES = 25 * 1024 * 1024;
 
 export type InstagramStreamProbe = {
   sizeBytes: number;
@@ -81,8 +86,18 @@ export function needsInstagramTunnelHdNormalization(probe: InstagramStreamProbe)
 
 export function buildInstagramTunnelHdFfmpegArgs(
   inputPath: string,
-  outputPath: string
+  outputPath: string,
+  durationMs?: number | null
 ): string[] {
+  const durationSec =
+    durationMs != null && Number.isFinite(durationMs) && durationMs > 0
+      ? Math.max(5, durationMs / 1000)
+      : 60;
+  const totalBudgetKbps = Math.floor((TARGET_IG_TUNNEL_HD_BYTES * 8) / 1000 / durationSec);
+  const videoMaxrateKbps = Math.max(1600, Math.min(4000, totalBudgetKbps - 128));
+  const videoBufsizeKbps = videoMaxrateKbps * 2;
+  const crf = durationSec > 75 ? 22 : 21;
+
   return [
     "-y",
     "-loglevel",
@@ -94,13 +109,13 @@ export function buildInstagramTunnelHdFfmpegArgs(
     "-c:v",
     "libx264",
     "-preset",
-    "medium",
+    "fast",
     "-crf",
-    "19",
+    String(crf),
     "-maxrate",
-    "6000k",
+    `${videoMaxrateKbps}k`,
     "-bufsize",
-    "12000k",
+    `${videoBufsizeKbps}k`,
     "-profile:v",
     "high",
     "-level",
@@ -140,33 +155,78 @@ export function buildInstagramTunnelHdFfmpegArgs(
   ];
 }
 
-export function computeInstagramEncodingTarget(durationMs: number | null | undefined): {
+export function computeInstagramEncodingTarget(
+  durationMs: number | null | undefined,
+  measuredBytesPerSec?: number | null
+): {
   videoMaxrateKbps: number;
   videoBufsizeKbps: number;
   audioBitrateKbps: number;
+  crf: number;
   scaleFilter: string;
+  resolutionLabel: "1080p" | "720p" | "540p";
+  targetBytes: number;
 } {
   const durationSec =
     durationMs != null && Number.isFinite(durationMs) && durationMs > 0
       ? Math.max(5, durationMs / 1000)
       : 60;
-  const audioBitrateKbps = durationSec > 75 ? 64 : 96;
-  const totalBudgetKbps = Math.floor((TARGET_IG_RUPLOAD_BYTES * 8) / 1000 / durationSec);
-  const videoMaxrateKbps = Math.max(240, Math.min(1200, totalBudgetKbps - audioBitrateKbps));
-  const scaleFilter =
-    durationSec > 80
-      ? "scale=540:960:force_original_aspect_ratio=decrease:flags=lanczos"
-      : "scale=720:1280:force_original_aspect_ratio=decrease:flags=lanczos";
+
+  // Target ~8 seconds of transfer on measured upload speed (leaving ~22s headroom for Meta ingest)
+  const adaptiveBytes =
+    measuredBytesPerSec != null &&
+    Number.isFinite(measuredBytesPerSec) &&
+    measuredBytesPerSec > 0
+      ? Math.max(
+          TARGET_IG_RUPLOAD_BYTES,
+          Math.min(MAX_IG_RUPLOAD_ADAPTIVE_BYTES, Math.floor(measuredBytesPerSec * 8))
+        )
+      : TARGET_IG_RUPLOAD_BYTES;
+
+  const totalBudgetKbps = Math.floor((adaptiveBytes * 8) / 1000 / durationSec);
+  const audioBitrateKbps =
+    totalBudgetKbps >= 1200 ? 128 : durationSec > 75 && totalBudgetKbps < 500 ? 64 : 96;
+  const videoMaxrateKbps = Math.max(
+    240,
+    Math.min(4000, totalBudgetKbps - audioBitrateKbps)
+  );
+
+  let scaleFilter: string;
+  let resolutionLabel: "1080p" | "720p" | "540p";
+  let crf: number;
+  if (videoMaxrateKbps >= 1400) {
+    scaleFilter =
+      "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,format=yuv420p";
+    resolutionLabel = "1080p";
+    crf = videoMaxrateKbps >= 2500 ? 21 : 22;
+  } else if (videoMaxrateKbps >= 360 && (durationSec <= 80 || videoMaxrateKbps >= 450)) {
+    scaleFilter =
+      "scale=720:1280:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,format=yuv420p";
+    resolutionLabel = "720p";
+    crf = videoMaxrateKbps >= 800 ? 23 : 25;
+  } else {
+    scaleFilter =
+      "scale=540:960:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,format=yuv420p";
+    resolutionLabel = "540p";
+    crf = 26;
+  }
+
   return {
     videoMaxrateKbps,
     videoBufsizeKbps: videoMaxrateKbps * 2,
     audioBitrateKbps,
+    crf,
     scaleFilter,
+    resolutionLabel,
+    targetBytes: adaptiveBytes,
   };
 }
 
-export function needsInstagramNormalization(probe: InstagramStreamProbe): boolean {
-  if (probe.sizeBytes > MAX_IG_RUPLOAD_DIRECT_BYTES) return true;
+export function needsInstagramNormalization(
+  probe: InstagramStreamProbe,
+  maxDirectBytes = MAX_IG_RUPLOAD_DIRECT_BYTES
+): boolean {
+  if (probe.sizeBytes > maxDirectBytes) return true;
   if (probe.videoCodec && probe.videoCodec.toLowerCase() !== "h264") return true;
   if (probe.videoPixFmt && probe.videoPixFmt.toLowerCase() !== "yuv420p") return true;
   if (probe.audioCodec && probe.audioCodec.toLowerCase() !== "aac") return true;
@@ -230,19 +290,47 @@ async function probeMp4ForInstagram(
   }
 }
 
+async function readMeasuredUploadBytesPerSec(): Promise<number | null> {
+  try {
+    const row = await prisma.appSetting.findUnique({
+      where: { key: "worker.lastUploadSpeed" },
+    });
+    if (!row?.value) return null;
+    const parsed = JSON.parse(row.value) as { bytesPerSec?: unknown };
+    if (typeof parsed.bytesPerSec === "number" && Number.isFinite(parsed.bytesPerSec) && parsed.bytesPerSec > 0) {
+      return parsed.bytesPerSec;
+    }
+  } catch {
+    // ignore malformed speed setting
+  }
+  return null;
+}
+
 async function prepareInstagramUploadFile(
   inputPath: string,
   originalSizeBytes: number,
-  durationMs: number | null | undefined
-): Promise<{ uploadPath: string; uploadSizeBytes: number; cleanupPath: string | null }> {
+  durationMs: number | null | undefined,
+  measuredBytesPerSec?: number | null
+): Promise<{
+  uploadPath: string;
+  uploadSizeBytes: number;
+  cleanupPath: string | null;
+  resolutionLabel: string;
+}> {
   const probe = await probeMp4ForInstagram(inputPath, originalSizeBytes);
-  if (!needsInstagramNormalization(probe)) {
-    return { uploadPath: inputPath, uploadSizeBytes: originalSizeBytes, cleanupPath: null };
-  }
-
   const effectiveDurationMs =
     durationMs ?? (probe.videoDurationSec ? probe.videoDurationSec * 1000 : null);
-  const target = computeInstagramEncodingTarget(effectiveDurationMs);
+  const target = computeInstagramEncodingTarget(effectiveDurationMs, measuredBytesPerSec);
+  const directLimitBytes = Math.round(target.targetBytes * 1.1);
+
+  if (!needsInstagramNormalization(probe, directLimitBytes)) {
+    return {
+      uploadPath: inputPath,
+      uploadSizeBytes: originalSizeBytes,
+      cleanupPath: null,
+      resolutionLabel: probe.width && probe.height ? `${probe.width}x${probe.height}` : "original",
+    };
+  }
 
   const tmpOut = path.join(
     os.tmpdir(),
@@ -263,9 +351,9 @@ async function prepareInstagramUploadFile(
         "-c:v",
         "libx264",
         "-preset",
-        "veryfast",
+        "fast",
         "-crf",
-        "26",
+        String(target.crf),
         "-maxrate",
         `${target.videoMaxrateKbps}k`,
         "-bufsize",
@@ -273,15 +361,25 @@ async function prepareInstagramUploadFile(
         "-profile:v",
         "high",
         "-level",
-        "4.0",
+        "4.2",
         "-g",
         "60",
+        "-keyint_min",
+        "60",
+        "-sc_threshold",
+        "0",
         "-x264-params",
         "open-gop=0",
         "-pix_fmt",
         "yuv420p",
         "-color_range",
         "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
         "-r",
         "30",
         "-c:a",
@@ -295,6 +393,8 @@ async function prepareInstagramUploadFile(
         "-shortest",
         "-movflags",
         "+faststart",
+        "-use_editlist",
+        "0",
         tmpOut,
       ],
       { maxBuffer: 10 * 1024 * 1024 }
@@ -304,10 +404,16 @@ async function prepareInstagramUploadFile(
       uploadPath: tmpOut,
       uploadSizeBytes: outStat.size,
       cleanupPath: tmpOut,
+      resolutionLabel: target.resolutionLabel,
     };
   } catch {
     fs.rmSync(/*turbopackIgnore: true*/ tmpOut, { force: true });
-    return { uploadPath: inputPath, uploadSizeBytes: originalSizeBytes, cleanupPath: null };
+    return {
+      uploadPath: inputPath,
+      uploadSizeBytes: originalSizeBytes,
+      cleanupPath: null,
+      resolutionLabel: "original",
+    };
   }
 }
 
@@ -424,7 +530,8 @@ function parseSavedContainer(raw: string | null | undefined): SavedInstagramCont
 async function prepareInstagramTunnelHdFile(
   inputPath: string,
   originalSizeBytes: number,
-  videoId: string
+  videoId: string,
+  durationMs?: number | null
 ): Promise<{
   uploadPath: string;
   uploadSizeBytes: number;
@@ -432,7 +539,9 @@ async function prepareInstagramTunnelHdFile(
   usedHdDerivative: boolean;
 }> {
   const probe = await probeMp4ForInstagram(inputPath, originalSizeBytes);
-  if (!needsInstagramTunnelHdNormalization(probe)) {
+  const effectiveDurationMs =
+    durationMs ?? (probe.videoDurationSec ? probe.videoDurationSec * 1000 : null);
+  if (!needsInstagramTunnelHdNormalization(probe) && originalSizeBytes <= TARGET_IG_TUNNEL_HD_BYTES * 1.15) {
     return {
       uploadPath: inputPath,
       uploadSizeBytes: originalSizeBytes,
@@ -446,9 +555,13 @@ async function prepareInstagramTunnelHdFile(
   const outPath = path.join(/*turbopackIgnore: true*/ derivativesDir, `ig-hd-${videoId}.mp4`);
 
   try {
-    await execFileAsync("ffmpeg", buildInstagramTunnelHdFfmpegArgs(inputPath, outPath), {
-      maxBuffer: 10 * 1024 * 1024,
-    });
+    await execFileAsync(
+      "ffmpeg",
+      buildInstagramTunnelHdFfmpegArgs(inputPath, outPath, effectiveDurationMs),
+      {
+        maxBuffer: 10 * 1024 * 1024,
+      }
+    );
     const outStat = fs.statSync(/*turbopackIgnore: true*/ outPath);
     return {
       uploadPath: outPath,
@@ -473,6 +586,17 @@ export function isPublicPullFailureError(err: unknown): boolean {
     return true;
   }
   return /2207077|2207052|Media upload has failed/i.test(err.message);
+}
+
+export function isRuploadSizeTimeoutError(err: unknown): boolean {
+  if (err instanceof PlatformApiError) {
+    if (err.code === "META_RUPLOAD_PROCESSINGFAILEDERROR") return true;
+    return /ProcessingFailedError|Request processing failed/i.test(err.message);
+  }
+  if (err instanceof Error) {
+    return /socket timed out|ProcessingFailedError/i.test(err.message);
+  }
+  return false;
 }
 
 async function resolveOptionalInstagramPublicMediaUrls(
@@ -624,22 +748,42 @@ export const instagramAdapter: PlatformAdapter = {
       : { videoUrl: null, coverUrl: null };
     const usePublicPull = Boolean(initialPublicUrls.videoUrl);
 
+    const measuredBytesPerSec = await readMeasuredUploadBytesPerSec();
+
     // Prepare Instagram-compliant MP4:
-    // - Tunnel mode: 1080x1920 Full HD sweet spot (yuv420p, bt709, CRF 19, maxrate 6M, closed GOP, AAC 128k 48kHz, +faststart)
-    // - Direct rupload fallback: compact <= 4.2 MB profile to fit rupload's ~30s edge timeout
+    // - Tunnel mode: 1080x1920 Full HD sweet spot (yuv420p, bt709, CRF 21, maxrate 4.5M, closed GOP, AAC 128k 48kHz, +faststart)
+    // - Direct rupload fallback: adaptive budget based on measured upload speed (up to 32 MB 1080p HD on fast fiber, down to 3.8 MB on slow links)
     const prepared = skipUpload
       ? {
           uploadPath: input.filePath,
           uploadSizeBytes: stat.size,
           cleanupPath: null,
           usedHdDerivative: false,
+          resolutionLabel: "existing",
         }
       : usePublicPull && jobRow?.videoId
-        ? await prepareInstagramTunnelHdFile(input.filePath, stat.size, jobRow.videoId)
+        ? {
+            ...(await prepareInstagramTunnelHdFile(
+              input.filePath,
+              stat.size,
+              jobRow.videoId,
+              input.durationMs
+            )),
+            resolutionLabel: "1080p HD",
+          }
         : {
-            ...(await prepareInstagramUploadFile(input.filePath, stat.size, input.durationMs)),
+            ...(await prepareInstagramUploadFile(
+              input.filePath,
+              stat.size,
+              input.durationMs,
+              measuredBytesPerSec
+            )),
             usedHdDerivative: false,
           };
+
+    let deliverySummary = usePublicPull
+      ? `tunnel ${prepared.resolutionLabel}`
+      : `rupload ${prepared.resolutionLabel}`;
 
     const publicUrls =
       usePublicPull && jobRow?.videoId && prepared.usedHdDerivative
@@ -715,6 +859,73 @@ export const instagramAdapter: PlatformAdapter = {
       return nextContainer;
     };
 
+    const uploadViaDirectRuploadWithStepDown = async (opts: {
+      initialContainer: SavedInstagramContainer;
+      initialPath: string;
+      initialSizeBytes: number;
+      progressBasePct: number;
+      progressSpanPct: number;
+      modePrefix: string;
+      initialResolutionLabel: string;
+    }): Promise<SavedInstagramContainer> => {
+      let activeContainer = opts.initialContainer;
+      try {
+        await uploadFileToMetaRupload({
+          uploadUrl: activeContainer.uploadUrl,
+          filePath: opts.initialPath,
+          totalBytes: opts.initialSizeBytes,
+          startOffset: 0,
+          accessToken,
+          onProgress: (bytesUploaded, bytesPerSec) => {
+            const pct =
+              opts.initialSizeBytes > 0
+                ? opts.progressBasePct + (bytesUploaded / opts.initialSizeBytes) * opts.progressSpanPct
+                : 85;
+            return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
+          },
+        });
+        deliverySummary = `${opts.modePrefix} ${opts.initialResolutionLabel}`;
+        return activeContainer;
+      } catch (uploadErr) {
+        if (!isRuploadSizeTimeoutError(uploadErr) || opts.initialSizeBytes <= MAX_IG_RUPLOAD_DIRECT_BYTES) {
+          throw uploadErr;
+        }
+        console.warn(
+          `[instagram] Direct rupload (${(opts.initialSizeBytes / (1024 * 1024)).toFixed(1)} MB) timed out with ProcessingFailedError; stepping down to compact <=4.2 MB profile.`
+        );
+        const compactPrepared = await prepareInstagramUploadFile(
+          input.filePath,
+          stat.size,
+          input.durationMs,
+          null
+        );
+        if (compactPrepared.cleanupPath) {
+          cleanupPaths.push(compactPrepared.cleanupPath);
+        }
+        effectiveFileSize = compactPrepared.uploadSizeBytes;
+        activeContainer = await createInstagramContainer({
+          videoUrl: null,
+          coverUrl: null,
+        });
+        await uploadFileToMetaRupload({
+          uploadUrl: activeContainer.uploadUrl,
+          filePath: compactPrepared.uploadPath,
+          totalBytes: effectiveFileSize,
+          startOffset: 0,
+          accessToken,
+          onProgress: (bytesUploaded, bytesPerSec) => {
+            const pct =
+              effectiveFileSize > 0
+                ? opts.progressBasePct + (bytesUploaded / effectiveFileSize) * opts.progressSpanPct
+                : 85;
+            return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
+          },
+        });
+        deliverySummary = `${opts.modePrefix} compact ${compactPrepared.resolutionLabel}`;
+        return activeContainer;
+      }
+    };
+
     try {
       // Step 1: Create Reels container (async video_url pull if tunnel is healthy, else direct rupload)
       if (!container) {
@@ -726,22 +937,20 @@ export const instagramAdapter: PlatformAdapter = {
 
       // Step 2: Upload binary to rupload.facebook.com (skipped when Meta pulls via video_url)
       if (!skipUpload && !usePublicPull) {
-        await uploadFileToMetaRupload({
-          uploadUrl: container.uploadUrl,
-          filePath: prepared.uploadPath,
-          totalBytes: effectiveFileSize,
-          startOffset: 0,
-          accessToken,
-          onProgress: (bytesUploaded, bytesPerSec) => {
-            const pct = effectiveFileSize > 0 ? 5 + (bytesUploaded / effectiveFileSize) * 80 : 85;
-            return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
-          },
+        container = await uploadViaDirectRuploadWithStepDown({
+          initialContainer: container,
+          initialPath: prepared.uploadPath,
+          initialSizeBytes: effectiveFileSize,
+          progressBasePct: 5,
+          progressSpanPct: 80,
+          modePrefix: "rupload",
+          initialResolutionLabel: prepared.resolutionLabel,
         });
       }
 
       // Step 3: Poll until container status_code === FINISHED
-      // If public tunnel pull fails (e.g. error 2207077 from transient tunnel drop), automatically
-      // fall back to direct rupload.facebook.com binary upload in the same attempt.
+      // If public tunnel pull fails (e.g. error 2207077 from transient tunnel drop or cover_url),
+      // retry tunnel once without cover_url if still healthy; only then fall back to direct rupload.
       await emitProgress("FINALIZING", effectiveFileSize, 0, 90);
       if (!skipPolling) {
         try {
@@ -752,40 +961,74 @@ export const instagramAdapter: PlatformAdapter = {
           });
         } catch (pollErr) {
           if (usePublicPull && !skipUpload && isPublicPullFailureError(pollErr)) {
-            console.warn(
-              `[instagram] Public video_url pull failed (${pollErr instanceof Error ? pollErr.message : String(pollErr)}); falling back to direct rupload.`
-            );
-            const fallbackPrepared = await prepareInstagramUploadFile(
-              input.filePath,
-              stat.size,
-              input.durationMs
-            );
-            if (fallbackPrepared.cleanupPath) {
-              cleanupPaths.push(fallbackPrepared.cleanupPath);
+            let tunnelRetrySucceeded = false;
+            if (publicUrls.videoUrl) {
+              const retryUrls = jobRow?.videoId
+                ? await resolveOptionalInstagramPublicMediaUrls(
+                    jobRow.videoId,
+                    false,
+                    prepared.usedHdDerivative,
+                    false
+                  )
+                : { videoUrl: null, coverUrl: null };
+              if (retryUrls.videoUrl) {
+                console.warn(
+                  `[instagram] Public video_url pull failed (${pollErr instanceof Error ? pollErr.message : String(pollErr)}); retrying tunnel once without cover_url.`
+                );
+                try {
+                  container = await createInstagramContainer({
+                    videoUrl: retryUrls.videoUrl,
+                    coverUrl: null,
+                  });
+                  await pollInstagramContainerUntilReady({
+                    containerId: container.containerId,
+                    accessToken,
+                    graphVersion,
+                  });
+                  tunnelRetrySucceeded = true;
+                  deliverySummary = `tunnel ${prepared.resolutionLabel} (retry)`;
+                } catch (retryErr) {
+                  if (!isPublicPullFailureError(retryErr)) {
+                    throw retryErr;
+                  }
+                }
+              }
             }
-            effectiveFileSize = fallbackPrepared.uploadSizeBytes;
-            container = await createInstagramContainer({
-              videoUrl: null,
-              coverUrl: null,
-            });
-            await uploadFileToMetaRupload({
-              uploadUrl: container.uploadUrl,
-              filePath: fallbackPrepared.uploadPath,
-              totalBytes: effectiveFileSize,
-              startOffset: 0,
-              accessToken,
-              onProgress: (bytesUploaded, bytesPerSec) => {
-                const pct =
-                  effectiveFileSize > 0 ? 10 + (bytesUploaded / effectiveFileSize) * 75 : 85;
-                return emitProgress("UPLOADING_VIDEO", bytesUploaded, bytesPerSec, pct);
-              },
-            });
-            await emitProgress("FINALIZING", effectiveFileSize, 0, 90);
-            await pollInstagramContainerUntilReady({
-              containerId: container.containerId,
-              accessToken,
-              graphVersion,
-            });
+
+            if (!tunnelRetrySucceeded) {
+              console.warn(
+                `[instagram] Public video_url pull failed (${pollErr instanceof Error ? pollErr.message : String(pollErr)}); falling back to adaptive direct rupload.`
+              );
+              const fallbackPrepared = await prepareInstagramUploadFile(
+                input.filePath,
+                stat.size,
+                input.durationMs,
+                measuredBytesPerSec
+              );
+              if (fallbackPrepared.cleanupPath) {
+                cleanupPaths.push(fallbackPrepared.cleanupPath);
+              }
+              effectiveFileSize = fallbackPrepared.uploadSizeBytes;
+              container = await createInstagramContainer({
+                videoUrl: null,
+                coverUrl: null,
+              });
+              container = await uploadViaDirectRuploadWithStepDown({
+                initialContainer: container,
+                initialPath: fallbackPrepared.uploadPath,
+                initialSizeBytes: effectiveFileSize,
+                progressBasePct: 10,
+                progressSpanPct: 75,
+                modePrefix: "rupload fallback",
+                initialResolutionLabel: fallbackPrepared.resolutionLabel,
+              });
+              await emitProgress("FINALIZING", effectiveFileSize, 0, 90);
+              await pollInstagramContainerUntilReady({
+                containerId: container.containerId,
+                accessToken,
+                graphVersion,
+              });
+            }
           } else {
             throw pollErr;
           }
@@ -836,12 +1079,13 @@ export const instagramAdapter: PlatformAdapter = {
 
       await emitProgress("FINALIZING", effectiveFileSize, 0, 100);
 
+      const sizeMb = (effectiveFileSize / (1024 * 1024)).toFixed(1);
       return {
         status: "PUBLISHED",
         remoteId: publishData.id,
         remoteContainerId: JSON.stringify(container),
         remoteUrl,
-        message: `Published Instagram Reel (${publishData.id}).`,
+        message: `Published Instagram Reel (${publishData.id}) [${deliverySummary}, ${sizeMb} MB].`,
       };
     } finally {
       for (const cleanupPath of cleanupPaths) {

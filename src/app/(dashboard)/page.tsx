@@ -616,7 +616,7 @@ export default async function OverviewPage() {
                   >
                     {ch.spec}
                   </span>
-                  <span className="tabular-num shrink-0 font-mono">
+                  <span className="tabular-num shrink-0 font-sans">
                     {ch.jobCount} live
                   </span>
                 </div>

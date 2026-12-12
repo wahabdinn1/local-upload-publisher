@@ -1,10 +1,43 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
+import { promisify } from "node:util";
 import { verifySignedMediaAsset } from "../lib/crypto";
 import { detectMimeType, resolveSafeMediaPath } from "../lib/media/ffprobe";
 import { prisma } from "../lib/prisma";
 import { resolveVideoMediaFilePath } from "../features/hubz-importer/scanner";
+
+const execFileAsync = promisify(execFile);
+
+async function ensureJpegCover(sourcePath: string, assetId: string): Promise<string> {
+  const ext = path.extname(sourcePath).toLowerCase();
+  if (ext === ".jpg" || ext === ".jpeg") {
+    return sourcePath;
+  }
+  const jpgPath = resolveSafeMediaPath(`derivatives/ig-cover-${assetId}.jpg`);
+  try {
+    const srcStat = fs.statSync(/*turbopackIgnore: true*/ sourcePath);
+    if (fs.existsSync(/*turbopackIgnore: true*/ jpgPath)) {
+      const dstStat = fs.statSync(/*turbopackIgnore: true*/ jpgPath);
+      if (dstStat.size > 0 && dstStat.mtimeMs >= srcStat.mtimeMs) {
+        return jpgPath;
+      }
+    }
+    fs.mkdirSync(/*turbopackIgnore: true*/ path.dirname(jpgPath), { recursive: true });
+    await execFileAsync(
+      "ffmpeg",
+      ["-y", "-loglevel", "error", "-i", sourcePath, "-frames:v", "1", "-q:v", "3", jpgPath],
+      { maxBuffer: 4 * 1024 * 1024 }
+    );
+    if (fs.existsSync(/*turbopackIgnore: true*/ jpgPath) && fs.statSync(/*turbopackIgnore: true*/ jpgPath).size > 0) {
+      return jpgPath;
+    }
+  } catch {
+    // Fall back to original thumbnail if ffmpeg JPEG conversion fails
+  }
+  return sourcePath;
+}
 
 export const TUNNEL_URL_SETTING_KEY = "worker.activeTunnelUrl";
 export const TUNNEL_STATUS_SETTING_KEY = "worker.tunnelStatus";
@@ -171,9 +204,13 @@ export function createSignedMediaHttpServer(
         }
         let fullPath: string | null = null;
         if (kind === "cover") {
-          fullPath = video.thumbnail9x16Path
+          const rawCoverPath = video.thumbnail9x16Path
             ? resolveSafeMediaPath(video.thumbnail9x16Path)
             : null;
+          fullPath =
+            rawCoverPath && fs.existsSync(/*turbopackIgnore: true*/ rawCoverPath)
+              ? await ensureJpegCover(rawCoverPath, assetId)
+              : null;
         } else if (kind === "ig-hd") {
           const candidatePath = resolveSafeMediaPath(`derivatives/ig-hd-${assetId}.mp4`);
           fullPath = fs.existsSync(/*turbopackIgnore: true*/ candidatePath)

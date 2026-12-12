@@ -103,11 +103,28 @@ export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
           : pathname === item.href || pathname.startsWith(`${item.href}/`);
       const badgeCount = countByHref[item.href];
       const showAccountsWarn = item.href === "/accounts" && counts?.accountsWarning;
+      const showLibraryEmpty = item.href === "/library" && counts?.library === 0;
+      const badgeLabel =
+        typeof badgeCount === "number" && badgeCount > 99 ? "99+" : badgeCount;
+      const tooltipText = [
+        item.title,
+        typeof badgeCount === "number" && badgeCount > 0
+          ? item.href === "/library"
+            ? `(${badgeCount} videos)`
+            : item.href === "/queue"
+              ? `(${badgeCount} in queue)`
+              : `(${badgeCount})`
+          : null,
+        showAccountsWarn ? "reconnect needed" : null,
+        showLibraryEmpty ? "nothing imported yet" : null,
+      ]
+        .filter(Boolean)
+        .join(" ");
       return (
-        <SidebarMenuItem key={item.href}>
+        <SidebarMenuItem key={item.href} className="relative">
           <SidebarMenuButton
             isActive={isActive}
-            tooltip={item.title}
+            tooltip={tooltipText}
             render={
               <Link
                 href={item.href}
@@ -125,20 +142,29 @@ export function AppSidebar({ counts }: { counts?: SidebarCounts }) {
             {showAccountsWarn && (
               <span
                 title="One or more accounts need reconnect"
-                className="pill-error rounded-base px-1.5 py-0.5 text-[10px] leading-none font-bold group-data-[collapsible=icon]:hidden"
+                className="pill-error ml-auto rounded-full px-1.5 py-0.5 text-[10px] leading-none font-bold group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:top-0.5 group-data-[collapsible=icon]:right-0.5 group-data-[collapsible=icon]:ml-0 group-data-[collapsible=icon]:px-1"
               >
                 !
               </span>
             )}
-            {typeof badgeCount === "number" && badgeCount > 0 && (
+            {typeof badgeCount === "number" && badgeCount > 0 && !showAccountsWarn && (
               <span
                 className={
-                  isActive
-                    ? "tabular-num ml-auto text-xs font-bold text-main-foreground group-data-[collapsible=icon]:hidden"
-                    : "tabular-num ml-auto text-xs font-medium text-muted-foreground group-data-[collapsible=icon]:hidden"
+                  (isActive
+                    ? "tabular-num ml-auto text-xs font-bold text-main-foreground"
+                    : "tabular-num ml-auto text-xs font-medium text-muted-foreground") +
+                  " group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:top-0.5 group-data-[collapsible=icon]:right-0.5 group-data-[collapsible=icon]:ml-0 group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:h-4 group-data-[collapsible=icon]:min-w-4 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:rounded-full group-data-[collapsible=icon]:border group-data-[collapsible=icon]:border-border group-data-[collapsible=icon]:bg-main group-data-[collapsible=icon]:px-1 group-data-[collapsible=icon]:text-[10px] group-data-[collapsible=icon]:leading-none group-data-[collapsible=icon]:text-main-foreground"
                 }
               >
-                {badgeCount}
+                {badgeLabel}
+              </span>
+            )}
+            {showLibraryEmpty && (
+              <span
+                title="Library is empty — import a kit to get started"
+                className="ml-auto rounded-base bg-amber-100 px-1.5 py-0.5 text-[10px] leading-none font-bold text-amber-900 group-data-[collapsible=icon]:absolute group-data-[collapsible=icon]:top-0.5 group-data-[collapsible=icon]:right-0.5 group-data-[collapsible=icon]:ml-0 group-data-[collapsible=icon]:size-2 group-data-[collapsible=icon]:rounded-full group-data-[collapsible=icon]:border group-data-[collapsible=icon]:border-border group-data-[collapsible=icon]:bg-amber-400 group-data-[collapsible=icon]:p-0"
+              >
+                <span className="group-data-[collapsible=icon]:hidden">Empty</span>
               </span>
             )}
           </SidebarMenuButton>

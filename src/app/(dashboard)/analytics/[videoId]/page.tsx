@@ -53,6 +53,11 @@ export type VideoDetailPlatformJob = {
     shares: number;
     saves: number;
     reach: number;
+    impressions?: number | null;
+    ctr?: number | null;
+    avgViewDurationSec?: number | null;
+    avgViewPercentage?: number | null;
+    estimatedMinutesWatched?: number | null;
   }>;
 };
 
@@ -134,6 +139,11 @@ export default async function VideoAnalyticsDetailPage({
         shares: snap.shares,
         saves: snap.saves,
         reach: snap.reach,
+        impressions: snap.impressions ?? null,
+        ctr: snap.ctr ?? null,
+        avgViewDurationSec: snap.avgViewDurationSec ?? null,
+        avgViewPercentage: snap.avgViewPercentage ?? null,
+        estimatedMinutesWatched: snap.estimatedMinutesWatched ?? null,
       })),
     }));
 
@@ -160,6 +170,11 @@ export default async function VideoAnalyticsDetailPage({
         shares: snap.shares,
         saves: snap.saves,
         reach: snap.reach,
+        impressions: snap.impressions ?? null,
+        ctr: snap.ctr ?? null,
+        avgViewDurationSec: snap.avgViewDurationSec ?? null,
+        avgViewPercentage: snap.avgViewPercentage ?? null,
+        estimatedMinutesWatched: snap.estimatedMinutesWatched ?? null,
       })),
     };
   });

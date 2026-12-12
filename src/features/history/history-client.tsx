@@ -1,4 +1,12 @@
 "use client";
+import {
+  PLATFORM_TABS,
+  type BatchSyncSnapshotItem,
+  type HistoryJobItem,
+  type PlatformTab,
+  type StatusFilter,
+} from "./history-shared";
+export type { HistoryJobItem } from "./history-shared";
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
@@ -59,57 +67,6 @@ import {
 import { RemoteMetadataButton } from "./remote-metadata-button";
 import { TikTokUrlButton } from "./tiktok-url-button";
 
-export type HistoryJobItem = {
-  id: string;
-  videoId?: string;
-  platform: string;
-  status: string;
-  lastErrorMessage?: string | null;
-  title: string | null;
-  displayTitle: string;
-  caption: string;
-  remotePostId: string | null;
-  publishedUrl: string | null;
-  effectiveDateIso: string;
-  sourceProjectSlug: string | null;
-  durationMs: number | null;
-  isLandscape?: boolean;
-  thumbnailPath: string | null;
-  selectedThumbnailPath?: string | null;
-  hasLocalThumbnail: boolean;
-  youtubeTags: string[];
-  kitDraft: KitMetadataDraft | null;
-  kitUpdatedAtIso?: string | null;
-  metadataUpdatedAtIso?: string | null;
-  changelog: MetadataChangelogEntry[];
-  tikTokModeBadge: { label: string; title: string } | null;
-  commentBadge: { label: string; cls: string; muted?: boolean; title?: string } | null;
-  fbStoryBadge: { label: string; cls: string; muted?: boolean; title?: string } | null;
-};
-
-type BatchSyncSnapshotItem = {
-  id: string;
-  platform: string;
-  durationMs: number | null;
-  displayTitle: string;
-  changedFields: MetadataFieldKey[];
-  titleDiff: { before: string; after: string } | null;
-  captionDiff: { before: string; after: string } | null;
-  tagsDiff: { before: string[]; after: string[] } | null;
-  status: "pending" | "syncing" | "ok" | "failed";
-  error?: string;
-};
-
-type PlatformTab = "ALL" | "YOUTUBE" | "FACEBOOK" | "INSTAGRAM" | "TIKTOK";
-type StatusFilter = "ALL" | "PUBLISHED" | "PLATFORM_SCHEDULED" | "DRIFT" | "FAILED" | "CANCELLED";
-
-const PLATFORM_TABS: Array<{ id: PlatformTab; label: string }> = [
-  { id: "ALL", label: "All" },
-  { id: "YOUTUBE", label: "YouTube" },
-  { id: "FACEBOOK", label: "Facebook" },
-  { id: "INSTAGRAM", label: "Instagram" },
-  { id: "TIKTOK", label: "TikTok" },
-];
 
 export function HistoryClient({
   initialJobs,

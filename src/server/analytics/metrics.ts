@@ -14,6 +14,12 @@ export type MetricValues = {
   shares: number;
   saves: number;
   reach: number;
+  // Extended metrics (YouTube Analytics API; null/absent on other platforms)
+  impressions?: number | null;
+  ctr?: number | null;
+  avgViewDurationSec?: number | null;
+  avgViewPercentage?: number | null;
+  estimatedMinutesWatched?: number | null;
 };
 
 export type MetricSnapshotPoint = MetricValues & {
@@ -146,6 +152,56 @@ export function parseYouTubeVideoStatistics(
     saves: 0,
     reach: 0,
   };
+}
+
+function toSafeFloat(value: unknown): number | null {
+  const parsed = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export type YouTubeAnalyticsMetrics = {
+  impressions: number | null;
+  ctr: number | null;
+  avgViewDurationSec: number | null;
+  avgViewPercentage: number | null;
+  estimatedMinutesWatched: number | null;
+};
+
+/**
+ * Parses a YouTube Analytics API v2 reports response (dimensions=video)
+ * into a per-video map of extended metrics keyed by video id.
+ */
+export function parseYouTubeAnalyticsReport(
+  payload:
+    | {
+        columnHeaders?: Array<{ name?: string }>;
+        rows?: unknown[][];
+      }
+    | null
+    | undefined
+): Map<string, YouTubeAnalyticsMetrics> {
+  const result = new Map<string, YouTubeAnalyticsMetrics>();
+  const headers = payload?.columnHeaders ?? [];
+  const idx = (name: string) => headers.findIndex((h) => h?.name === name);
+  const iVideo = idx("video");
+  const iImpressions = idx("impressions");
+  const iCtr = idx("clickThroughRate");
+  const iAvgDur = idx("averageViewDuration");
+  const iAvgPct = idx("averageViewPercentage");
+  const iMinutes = idx("estimatedMinutesWatched");
+  if (iVideo < 0) return result;
+  for (const row of payload?.rows ?? []) {
+    const videoId = row?.[iVideo];
+    if (typeof videoId !== "string" || !videoId) continue;
+    result.set(videoId, {
+      impressions: iImpressions >= 0 ? toSafeInt(row[iImpressions]) : null,
+      ctr: iCtr >= 0 ? toSafeFloat(row[iCtr]) : null,
+      avgViewDurationSec: iAvgDur >= 0 ? toSafeFloat(row[iAvgDur]) : null,
+      avgViewPercentage: iAvgPct >= 0 ? toSafeFloat(row[iAvgPct]) : null,
+      estimatedMinutesWatched: iMinutes >= 0 ? toSafeFloat(row[iMinutes]) : null,
+    });
+  }
+  return result;
 }
 
 export function parseTikTokVideoMetrics(
@@ -499,6 +555,18 @@ export function sliceAnalyticsJobsForDateRange(
         shares: Math.max(0, snap.shares - baseline.shares),
         saves: Math.max(0, snap.saves - baseline.saves),
         reach: Math.max(0, snap.reach - baseline.reach),
+        // Rates are lifetime ratios, not cumulative counts: keep the snapshot's own values.
+        impressions:
+          snap.impressions != null && baseline.impressions != null
+            ? Math.max(0, snap.impressions - baseline.impressions)
+            : (snap.impressions ?? null),
+        ctr: snap.ctr ?? null,
+        avgViewDurationSec: snap.avgViewDurationSec ?? null,
+        avgViewPercentage: snap.avgViewPercentage ?? null,
+        estimatedMinutesWatched:
+          snap.estimatedMinutesWatched != null && baseline.estimatedMinutesWatched != null
+            ? Math.max(0, snap.estimatedMinutesWatched - baseline.estimatedMinutesWatched)
+            : (snap.estimatedMinutesWatched ?? null),
       })),
     };
   });
@@ -517,6 +585,22 @@ export function computeViewsPerDay(
   const ageDays =
     maxWindowDays && maxWindowDays > 0 ? Math.min(rawAgeDays, maxWindowDays) : rawAgeDays;
   return Math.round((totalViews / ageDays) * 10) / 10;
+}
+
+/**
+ * Weekly velocity classification. HIT additionally requires an absolute
+ * weekly delta so dormant-catalog noise (median velocity can be ~0.3/day)
+ * is never labeled a hit.
+ */
+export function classifyVelocity(
+  viewsPerDay: number,
+  deltaViews: number,
+  medianVelocity: number
+): string {
+  if (medianVelocity <= 0) return "-";
+  if (viewsPerDay >= 2 * medianVelocity && deltaViews >= 20) return "HIT";
+  if (viewsPerDay <= 0.5 * medianVelocity) return "MISS";
+  return "FLAT";
 }
 
 export function aggregateAnalyticsDashboard(
@@ -548,14 +632,22 @@ export function aggregateAnalyticsDashboard(
     }
     const latest: MetricValues =
       sortedSnapshots.length > 0
-        ? {
-            views: sortedSnapshots[sortedSnapshots.length - 1].views,
-            likes: sortedSnapshots[sortedSnapshots.length - 1].likes,
-            comments: sortedSnapshots[sortedSnapshots.length - 1].comments,
-            shares: sortedSnapshots[sortedSnapshots.length - 1].shares,
-            saves: sortedSnapshots[sortedSnapshots.length - 1].saves,
-            reach: sortedSnapshots[sortedSnapshots.length - 1].reach,
-          }
+        ? (() => {
+            const last = sortedSnapshots[sortedSnapshots.length - 1];
+            return {
+              views: last.views,
+              likes: last.likes,
+              comments: last.comments,
+              shares: last.shares,
+              saves: last.saves,
+              reach: last.reach,
+              impressions: last.impressions ?? null,
+              ctr: last.ctr ?? null,
+              avgViewDurationSec: last.avgViewDurationSec ?? null,
+              avgViewPercentage: last.avgViewPercentage ?? null,
+              estimatedMinutesWatched: last.estimatedMinutesWatched ?? null,
+            };
+          })()
         : emptyMetrics();
 
     normalizedJobs.push({ job, sortedSnapshots, latest });
@@ -568,6 +660,9 @@ export function aggregateAnalyticsDashboard(
     pAgg.shares += latest.shares;
     pAgg.saves += latest.saves;
     pAgg.reach += latest.reach;
+    if (latest.impressions != null) {
+      pAgg.impressions = (pAgg.impressions ?? 0) + latest.impressions;
+    }
 
     totalsBase.views += latest.views;
     totalsBase.likes += latest.likes;
@@ -575,6 +670,9 @@ export function aggregateAnalyticsDashboard(
     totalsBase.shares += latest.shares;
     totalsBase.saves += latest.saves;
     totalsBase.reach += latest.reach;
+    if (latest.impressions != null) {
+      totalsBase.impressions = (totalsBase.impressions ?? 0) + latest.impressions;
+    }
   }
 
   for (const platform of ANALYTICS_PLATFORMS) {
@@ -681,6 +779,17 @@ export function aggregateAnalyticsDashboard(
         shares: existingPm.shares + latest.shares,
         saves: existingPm.saves + latest.saves,
         reach: existingPm.reach + latest.reach,
+        impressions:
+          existingPm.impressions != null || latest.impressions != null
+            ? (existingPm.impressions ?? 0) + (latest.impressions ?? 0)
+            : null,
+        ctr: latest.ctr ?? existingPm.ctr ?? null,
+        avgViewDurationSec: latest.avgViewDurationSec ?? existingPm.avgViewDurationSec ?? null,
+        avgViewPercentage: latest.avgViewPercentage ?? existingPm.avgViewPercentage ?? null,
+        estimatedMinutesWatched:
+          existingPm.estimatedMinutesWatched != null || latest.estimatedMinutesWatched != null
+            ? (existingPm.estimatedMinutesWatched ?? 0) + (latest.estimatedMinutesWatched ?? 0)
+            : null,
       };
       row.platformMetrics[job.platform] = {
         ...merged,

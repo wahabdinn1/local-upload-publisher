@@ -15,6 +15,7 @@ import {
   buildInstagramTunnelHdFfmpegArgs,
   computeInstagramEncodingTarget,
   isPublicPullFailureError,
+  isRuploadSizeTimeoutError,
   needsInstagramNormalization,
   needsInstagramTunnelHdNormalization,
   pollInstagramContainerUntilReady,
@@ -285,6 +286,22 @@ test("needsInstagramNormalization flags >4.2MB or yuvj420p files and computeInst
   const profile95s = computeInstagramEncodingTarget(95_000);
   assert.ok(profile95s.videoMaxrateKbps >= 240 && profile95s.videoMaxrateKbps < profile65s.videoMaxrateKbps);
   assert.ok(profile95s.scaleFilter.includes("540:960"));
+  assert.equal(profile95s.resolutionLabel, "540p");
+
+  // Fast link caps direct rupload at 10 MB (~8s transfer) to avoid Meta's ~30s rupload edge timeout
+  const fast125s = computeInstagramEncodingTarget(125_000, 2_670_000);
+  assert.equal(fast125s.targetBytes, 10 * 1024 * 1024);
+  assert.equal(fast125s.resolutionLabel, "720p");
+  assert.ok(fast125s.scaleFilter.includes("720:1280"));
+  assert.ok(fast125s.videoMaxrateKbps >= 500 && fast125s.videoMaxrateKbps <= 700);
+
+  const fast45s = computeInstagramEncodingTarget(45_000, 2_670_000);
+  assert.equal(fast45s.resolutionLabel, "1080p");
+  assert.ok(fast45s.scaleFilter.includes("1080:1920"));
+  assert.equal(fast45s.audioBitrateKbps, 128);
+
+  const slow500k = computeInstagramEncodingTarget(110_000, 500_000);
+  assert.ok(slow500k.targetBytes <= 4.2 * 1024 * 1024);
 });
 
 test("needsInstagramTunnelHdNormalization flags Remotion yuvj420p/bt470bg/>8Mbps/193k audio and builds 1080p sweet-spot ffmpeg args", () => {
@@ -324,14 +341,45 @@ test("needsInstagramTunnelHdNormalization flags Remotion yuvj420p/bt470bg/>8Mbps
     false
   );
 
-  const args = buildInstagramTunnelHdFfmpegArgs("in.mp4", "out.mp4");
-  assert.ok(args.includes("19"));
-  assert.ok(args.includes("6000k"));
-  assert.ok(args.includes("bt709"));
-  assert.ok(args.includes("128k"));
-  assert.ok(args.includes("48000"));
-  assert.ok(args.includes("+faststart"));
-  assert.ok(args.includes("-use_editlist"));
+  const args60s = buildInstagramTunnelHdFfmpegArgs("in.mp4", "out.mp4", 60_000);
+  assert.ok(args60s.includes("21"));
+  const maxrate60Idx = args60s.indexOf("-maxrate");
+  assert.ok(maxrate60Idx >= 0);
+  const maxrate60Val = Number.parseInt(args60s[maxrate60Idx + 1], 10);
+  assert.ok(maxrate60Val >= 3200 && maxrate60Val <= 3500);
+  assert.ok(args60s.includes("bt709"));
+  assert.ok(args60s.includes("128k"));
+  assert.ok(args60s.includes("48000"));
+  assert.ok(args60s.includes("+faststart"));
+  assert.ok(args60s.includes("-use_editlist"));
+
+  const args110s = buildInstagramTunnelHdFfmpegArgs("in.mp4", "out.mp4", 110_800);
+  assert.ok(args110s.includes("22"));
+  const maxrateIdx = args110s.indexOf("-maxrate");
+  assert.ok(maxrateIdx >= 0);
+  const maxrateVal = Number.parseInt(args110s[maxrateIdx + 1], 10);
+  assert.ok(maxrateVal >= 1600 && maxrateVal <= 2000);
+
+  assert.equal(
+    isRuploadSizeTimeoutError(
+      new PlatformApiError({
+        message: "Meta rupload binary transfer failed: ProcessingFailedError: Request processing failed",
+        code: "META_RUPLOAD_PROCESSINGFAILEDERROR",
+        retryable: true,
+      })
+    ),
+    true
+  );
+  assert.equal(
+    isRuploadSizeTimeoutError(
+      new PlatformApiError({
+        message: "Invalid OAuth access token",
+        code: "META_190",
+        retryable: false,
+      })
+    ),
+    false
+  );
 });
 
 test("isPublicPullFailureError detects Instagram 2207077 container errors and ignores auth/rate errors", () => {
